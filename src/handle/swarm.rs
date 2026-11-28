@@ -1,8 +1,7 @@
-use crate::error::{ConnexaResult, Error};
+use crate::error::ConnexaResult;
 use crate::handle::Connexa;
 use crate::types::{ConnexaSwarmEvent, SwarmCommand};
 use futures::StreamExt;
-use futures::channel::oneshot;
 use futures::stream::BoxStream;
 use libp2p::core::transport::ListenerId;
 use libp2p::swarm::ConnectionId;
@@ -33,201 +32,102 @@ where
     /// Initiates a dial attempt to connect to a remote peer using provided dial options
     /// Returns the ConnectionId upon successful connection
     pub async fn dial(&self, target: impl Into<DialOpts>) -> ConnexaResult<ConnectionId> {
-        let target = target.into();
-        let (tx, rx) = oneshot::channel();
+        let opt = target.into();
         self.connexa
-            .to_task
-            .clone()
-            .send(
-                SwarmCommand::Dial {
-                    opt: target,
-                    resp: tx,
-                }
-                .into(),
-            )
+            .send_result_request(|resp| SwarmCommand::Dial { opt, resp })
             .await
-            .map_err(|_| Error::ChannelClosed)?;
-
-        rx.await.map_err(|_| Error::ChannelClosed)?
     }
 
     /// Disconnects from a peer specified by either PeerId or ConnectionId
     pub async fn disconnect(&self, target_type: impl Into<ConnectionTarget>) -> ConnexaResult<()> {
         let target_type = target_type.into();
-        let (tx, rx) = oneshot::channel();
         self.connexa
-            .to_task
-            .clone()
-            .send(
-                SwarmCommand::Disconnect {
-                    target_type,
-                    resp: tx,
-                }
-                .into(),
-            )
+            .send_result_request(|resp| SwarmCommand::Disconnect { target_type, resp })
             .await
-            .map_err(|_| Error::ChannelClosed)?;
-
-        rx.await.map_err(|_| Error::ChannelClosed)?
     }
 
     /// Checks if we are connected to a specific peer
     pub async fn is_connected(&self, peer_id: PeerId) -> ConnexaResult<bool> {
-        let (tx, rx) = oneshot::channel();
         self.connexa
-            .to_task
-            .clone()
-            .send(SwarmCommand::IsConnected { peer_id, resp: tx }.into())
+            .send_request(|resp| SwarmCommand::IsConnected { peer_id, resp })
             .await
-            .map_err(|_| Error::ChannelClosed)?;
-        rx.await.map_err(|_| Error::ChannelClosed)
     }
 
     /// Returns a list of all currently connected peers
     pub async fn connected_peers(&self) -> ConnexaResult<Vec<PeerId>> {
-        let (tx, rx) = oneshot::channel();
         self.connexa
-            .to_task
-            .clone()
-            .send(SwarmCommand::ConnectedPeers { resp: tx }.into())
+            .send_request(|resp| SwarmCommand::ConnectedPeers { resp })
             .await
-            .map_err(|_| Error::ChannelClosed)?;
-
-        rx.await.map_err(|_| Error::ChannelClosed)
     }
 
     /// Start listening for incoming connections on the given multiaddress
     pub async fn listen_on(&self, addr: impl ToMultiaddr) -> ConnexaResult<ListenerId> {
         let address = addr.to_multiaddr()?;
-        let (tx, rx) = oneshot::channel();
         self.connexa
-            .to_task
-            .clone()
-            .send(SwarmCommand::ListenOn { address, resp: tx }.into())
+            .send_result_request(|resp| SwarmCommand::ListenOn { address, resp })
             .await
-            .map_err(|_| Error::ChannelClosed)?;
-
-        rx.await.map_err(|_| Error::ChannelClosed)?
     }
 
     /// Get a listening address by an existing [`ListenerId`]
     pub async fn get_listening_addresses(&self, id: ListenerId) -> ConnexaResult<Vec<Multiaddr>> {
-        let (tx, rx) = oneshot::channel();
         self.connexa
-            .to_task
-            .clone()
-            .send(SwarmCommand::GetListeningAddress { id, resp: tx }.into())
+            .send_result_request(|resp| SwarmCommand::GetListeningAddress { id, resp })
             .await
-            .map_err(|_| Error::ChannelClosed)?;
-
-        rx.await.map_err(|_| Error::ChannelClosed)?
     }
 
     /// Stops listening to the address associated with the given [`ListenerId`]
     pub async fn remove_listener(&self, listener_id: ListenerId) -> ConnexaResult<()> {
-        let (tx, rx) = oneshot::channel();
         self.connexa
-            .to_task
-            .clone()
-            .send(
-                SwarmCommand::RemoveListener {
-                    listener_id,
-                    resp: tx,
-                }
-                .into(),
-            )
+            .send_result_request(|resp| SwarmCommand::RemoveListener { listener_id, resp })
             .await
-            .map_err(|_| Error::ChannelClosed)?;
-
-        rx.await.map_err(|_| Error::ChannelClosed)?
     }
 
     /// Adds an external address that other peers can use to reach us
     pub async fn add_external_address(&self, address: impl ToMultiaddr) -> ConnexaResult<()> {
         let address = address.to_multiaddr()?;
-        let (tx, rx) = oneshot::channel();
         self.connexa
-            .to_task
-            .clone()
-            .send(SwarmCommand::AddExternalAddress { address, resp: tx }.into())
+            .send_result_request(|resp| SwarmCommand::AddExternalAddress { address, resp })
             .await
-            .map_err(|_| Error::ChannelClosed)?;
-
-        rx.await.map_err(|_| Error::ChannelClosed)?
     }
 
     /// Removes an external address
     pub async fn remove_external_address(&self, address: Multiaddr) -> ConnexaResult<()> {
-        let (tx, rx) = oneshot::channel();
         self.connexa
-            .to_task
-            .clone()
-            .send(SwarmCommand::RemoveExternalAddress { address, resp: tx }.into())
+            .send_result_request(|resp| SwarmCommand::RemoveExternalAddress { address, resp })
             .await
-            .map_err(|_| Error::ChannelClosed)?;
-
-        rx.await.map_err(|_| Error::ChannelClosed)?
     }
 
     /// Returns a list of all external addresses that other peers can use to reach us
     pub async fn external_addresses(&self) -> ConnexaResult<Vec<Multiaddr>> {
-        let (tx, rx) = oneshot::channel();
         self.connexa
-            .to_task
-            .clone()
-            .send(SwarmCommand::ListExternalAddresses { resp: tx }.into())
+            .send_request(|resp| SwarmCommand::ListExternalAddresses { resp })
             .await
-            .map_err(|_| Error::ChannelClosed)?;
-
-        rx.await.map_err(|_| Error::ChannelClosed)
     }
 
     /// Returns a list of all addresses we are currently listening on
     pub async fn listening_addresses(&self) -> ConnexaResult<Vec<Multiaddr>> {
-        let (tx, rx) = oneshot::channel();
         self.connexa
-            .to_task
-            .clone()
-            .send(SwarmCommand::ListListeningAddresses { resp: tx }.into())
+            .send_request(|resp| SwarmCommand::ListListeningAddresses { resp })
             .await
-            .map_err(|_| Error::ChannelClosed)?;
-
-        rx.await.map_err(|_| Error::ChannelClosed)
     }
 
     /// Associates an address with a PeerId in the local address book
     pub async fn add_peer_address(&self, peer_id: PeerId, address: Multiaddr) -> ConnexaResult<()> {
-        let (tx, rx) = oneshot::channel();
         self.connexa
-            .to_task
-            .clone()
-            .send(
-                SwarmCommand::AddPeerAddress {
-                    peer_id,
-                    address,
-                    resp: tx,
-                }
-                .into(),
-            )
+            .send_result_request(|resp| SwarmCommand::AddPeerAddress {
+                peer_id,
+                address,
+                resp,
+            })
             .await
-            .map_err(|_| Error::ChannelClosed)?;
-
-        rx.await.map_err(|_| Error::ChannelClosed)?
     }
 
     /// Subscribes to swarm connection events.
     pub async fn listener(&self) -> ConnexaResult<BoxStream<'static, ConnexaSwarmEvent>> {
-        let (tx, rx) = oneshot::channel();
         self.connexa
-            .to_task
-            .clone()
-            .send(SwarmCommand::Listener { resp: tx }.into())
+            .send_request(|resp| SwarmCommand::Listener { resp })
             .await
-            .map_err(|_| Error::ChannelClosed)?;
-
-        rx.await
-            .map_err(|_| Error::ChannelClosed)
-            .map(|rx| rx.boxed())
+            .map(StreamExt::boxed)
     }
 }
 

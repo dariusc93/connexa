@@ -3,7 +3,6 @@ use crate::handle::Connexa;
 use crate::types::RequestResponseCommand;
 use bytes::Bytes;
 use futures::StreamExt;
-use futures::channel::oneshot;
 use futures::stream::BoxStream;
 use indexmap::IndexSet;
 use libp2p::request_response::InboundRequestId;
@@ -36,17 +35,9 @@ where
         protocol: impl Into<OptionalStreamProtocol>,
     ) -> ConnexaResult<BoxStream<'static, (PeerId, InboundRequestId, Bytes)>> {
         let protocol = protocol.into().into_inner();
-        let (tx, rx) = oneshot::channel();
-
         self.connexa
-            .to_task
-            .clone()
-            .send(RequestResponseCommand::ListenForRequests { protocol, resp: tx }.into())
+            .send_result_request(|resp| RequestResponseCommand::ListenForRequests { protocol, resp })
             .await
-            .map_err(|_| Error::ChannelClosed)?;
-
-        rx.await
-            .map_err(|_| Error::ChannelClosed)?
             .map(StreamExt::boxed)
     }
 
@@ -67,25 +58,14 @@ where
             return Err(Error::InvalidConfig("request is empty".into()));
         }
 
-        let (tx, rx) = oneshot::channel();
-
         self.connexa
-            .to_task
-            .clone()
-            .send(
-                RequestResponseCommand::SendRequests {
-                    protocol,
-                    peers,
-                    request,
-                    resp: tx,
-                }
-                .into(),
-            )
+            .send_result_request(|resp| RequestResponseCommand::SendRequests {
+                protocol,
+                peers,
+                request,
+                resp,
+            })
             .await
-            .map_err(|_| Error::ChannelClosed)?;
-
-        rx.await
-            .map_err(|_| Error::ChannelClosed)?
             .map(StreamExt::boxed)
     }
 
@@ -102,24 +82,15 @@ where
             return Err(Error::InvalidConfig("request is empty".into()));
         }
 
-        let (tx, rx) = oneshot::channel();
-
-        self.connexa
-            .to_task
-            .clone()
-            .send(
-                RequestResponseCommand::SendRequest {
-                    protocol,
-                    peer_id,
-                    request,
-                    resp: tx,
-                }
-                .into(),
-            )
-            .await
-            .map_err(|_| Error::ChannelClosed)?;
-
-        let fut = rx.await.map_err(|_| Error::ChannelClosed)??;
+        let fut = self
+            .connexa
+            .send_result_request(|resp| RequestResponseCommand::SendRequest {
+                protocol,
+                peer_id,
+                request,
+                resp,
+            })
+            .await?;
         fut.await
     }
 
@@ -137,25 +108,15 @@ where
             return Err(Error::InvalidConfig("response is empty".into()));
         }
 
-        let (tx, rx) = oneshot::channel();
-
         self.connexa
-            .to_task
-            .clone()
-            .send(
-                RequestResponseCommand::SendResponse {
-                    protocol,
-                    peer_id,
-                    request_id,
-                    response,
-                    resp: tx,
-                }
-                .into(),
-            )
+            .send_result_request(|resp| RequestResponseCommand::SendResponse {
+                protocol,
+                peer_id,
+                request_id,
+                response,
+                resp,
+            })
             .await
-            .map_err(|_| Error::ChannelClosed)?;
-
-        rx.await.map_err(|_| Error::ChannelClosed)?
     }
 }
 

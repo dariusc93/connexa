@@ -1,9 +1,8 @@
-use crate::error::{ConnexaResult, Error};
+use crate::error::ConnexaResult;
 use crate::handle::Connexa;
 use crate::types::{GossipsubCommand, GossipsubEvent};
 use bytes::Bytes;
 use futures::StreamExt;
-use futures::channel::oneshot;
 use futures::stream::BoxStream;
 use libp2p::PeerId;
 use libp2p::gossipsub::{Hasher, IdentTopic, MessageAcceptance, MessageId, Topic, TopicHash};
@@ -31,16 +30,9 @@ where
     /// Subscribes to a specified topic in the gossipsub network.
     pub async fn subscribe(&self, topic: impl IntoTopic) -> ConnexaResult<()> {
         let topic = topic.into_topic();
-        let (tx, rx) = oneshot::channel();
-
         self.connexa
-            .to_task
-            .clone()
-            .send(GossipsubCommand::Subscribe { topic, resp: tx }.into())
+            .send_result_request(|resp| GossipsubCommand::Subscribe { topic, resp })
             .await
-            .map_err(|_| Error::ChannelClosed)?;
-
-        rx.await.map_err(|_| Error::ChannelClosed)?
     }
 
     /// Creates a listener for a specified gossipsub topic.
@@ -49,48 +41,26 @@ where
         topic: impl IntoTopic,
     ) -> ConnexaResult<BoxStream<'static, GossipsubEvent>> {
         let topic = topic.into_topic();
-        let (tx, rx) = oneshot::channel();
-
         self.connexa
-            .to_task
-            .clone()
-            .send(GossipsubCommand::GossipsubListener { topic, resp: tx }.into())
+            .send_result_request(|resp| GossipsubCommand::GossipsubListener { topic, resp })
             .await
-            .map_err(|_| Error::ChannelClosed)?;
-
-        rx.await
-            .map_err(|_| Error::ChannelClosed)?
-            .map(|rx| rx.boxed())
+            .map(StreamExt::boxed)
     }
 
     /// Unsubscribes from a specified gossipsub topic.
     pub async fn unsubscribe(&self, topic: impl IntoTopic) -> ConnexaResult<()> {
         let topic = topic.into_topic();
-        let (tx, rx) = oneshot::channel();
-
         self.connexa
-            .to_task
-            .clone()
-            .send(GossipsubCommand::Unsubscribe { topic, resp: tx }.into())
+            .send_result_request(|resp| GossipsubCommand::Unsubscribe { topic, resp })
             .await
-            .map_err(|_| Error::ChannelClosed)?;
-
-        rx.await.map_err(|_| Error::ChannelClosed)?
     }
 
     /// Retrieves a list of peers that are subscribed to a specified topic.
     pub async fn peers(&self, topic: impl IntoTopic) -> ConnexaResult<Vec<PeerId>> {
         let topic = topic.into_topic();
-        let (tx, rx) = oneshot::channel();
-
         self.connexa
-            .to_task
-            .clone()
-            .send(GossipsubCommand::Peers { topic, resp: tx }.into())
+            .send_result_request(|resp| GossipsubCommand::Peers { topic, resp })
             .await
-            .map_err(|_| Error::ChannelClosed)?;
-
-        rx.await.map_err(|_| Error::ChannelClosed)?
     }
 
     /// Publishes a message to a specified gossipsub topic.
@@ -101,23 +71,9 @@ where
     ) -> ConnexaResult<()> {
         let topic = topic.into_topic();
         let data = message.into();
-        let (tx, rx) = oneshot::channel();
-
         self.connexa
-            .to_task
-            .clone()
-            .send(
-                GossipsubCommand::Publish {
-                    topic,
-                    data,
-                    resp: tx,
-                }
-                .into(),
-            )
+            .send_result_request(|resp| GossipsubCommand::Publish { topic, data, resp })
             .await
-            .map_err(|_| Error::ChannelClosed)?;
-
-        rx.await.map_err(|_| Error::ChannelClosed)?
     }
 
     /// Reports validation results to the gossipsub system for a received message
@@ -127,24 +83,14 @@ where
         message_id: MessageId,
         message_acceptance: MessageAcceptance,
     ) -> ConnexaResult<bool> {
-        let (tx, rx) = oneshot::channel();
-
         self.connexa
-            .to_task
-            .clone()
-            .send(
-                GossipsubCommand::ReportMessage {
-                    peer_id,
-                    message_id,
-                    accept: message_acceptance,
-                    resp: tx,
-                }
-                .into(),
-            )
+            .send_result_request(|resp| GossipsubCommand::ReportMessage {
+                peer_id,
+                message_id,
+                accept: message_acceptance,
+                resp,
+            })
             .await
-            .map_err(|_| Error::ChannelClosed)?;
-
-        rx.await.map_err(|_| Error::ChannelClosed)?
     }
 }
 

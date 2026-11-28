@@ -49,6 +49,7 @@ use crate::handle::whitelist::ConnexaWhitelist;
 use crate::keystore::{Keychain, store::memory::MemoryKeystore};
 use crate::types::Command;
 use async_rt::CommunicationTask;
+use futures::channel::oneshot;
 use libp2p::identity::Keypair;
 use std::fmt::Debug;
 use tracing::Span;
@@ -203,5 +204,33 @@ impl<T, K> Connexa<T, K> {
             .send(Command::Custom(event))
             .await
             .map_err(|_| Error::ChannelClosed)
+    }
+
+    pub(crate) async fn send_request<C, R>(
+        &self,
+        build: impl FnOnce(oneshot::Sender<R>) -> C,
+    ) -> ConnexaResult<R>
+    where
+        T: Send + Sync + 'static,
+        C: Into<Command<T>>,
+    {
+        let (tx, rx) = oneshot::channel();
+        self.to_task
+            .clone()
+            .send(build(tx).into())
+            .await
+            .map_err(|_| Error::ChannelClosed)?;
+        rx.await.map_err(|_| Error::ChannelClosed)
+    }
+
+    pub(crate) async fn send_result_request<C, R>(
+        &self,
+        build: impl FnOnce(oneshot::Sender<ConnexaResult<R>>) -> C,
+    ) -> ConnexaResult<R>
+    where
+        T: Send + Sync + 'static,
+        C: Into<Command<T>>,
+    {
+        self.send_request(build).await?
     }
 }

@@ -2,7 +2,6 @@ use crate::error::{ConnexaResult, Error};
 use crate::handle::Connexa;
 use crate::types::RendezvousCommand;
 use bytes::Bytes;
-use futures::channel::oneshot;
 use libp2p::rendezvous::{Cookie, Namespace};
 use libp2p::{Multiaddr, PeerId};
 use std::io;
@@ -38,23 +37,14 @@ where
             .into_namespace()?
             .ok_or(Error::InvalidConfig("namespace is not provided".into()))?;
 
-        let (tx, rx) = oneshot::channel();
         self.connexa
-            .to_task
-            .clone()
-            .send(
-                RendezvousCommand::Register {
-                    namespace,
-                    peer_id,
-                    ttl,
-                    resp: tx,
-                }
-                .into(),
-            )
+            .send_result_request(|resp| RendezvousCommand::Register {
+                namespace,
+                peer_id,
+                ttl,
+                resp,
+            })
             .await
-            .map_err(|_| Error::ChannelClosed)?;
-
-        rx.await.map_err(|_| Error::ChannelClosed)?
     }
 
     /// Unregisters a peer from a namespace.
@@ -67,22 +57,13 @@ where
             .into_namespace()?
             .ok_or(Error::InvalidConfig("namespace is not provided".into()))?;
 
-        let (tx, rx) = oneshot::channel();
         self.connexa
-            .to_task
-            .clone()
-            .send(
-                RendezvousCommand::Unregister {
-                    namespace,
-                    peer_id,
-                    resp: tx,
-                }
-                .into(),
-            )
+            .send_result_request(|resp| RendezvousCommand::Unregister {
+                namespace,
+                peer_id,
+                resp,
+            })
             .await
-            .map_err(|_| Error::ChannelClosed)?;
-
-        rx.await.map_err(|_| Error::ChannelClosed)?
     }
 
     /// Discovers peers in a namespace.
@@ -94,24 +75,15 @@ where
         cookie: Option<Cookie>,
     ) -> ConnexaResult<(Cookie, Vec<(PeerId, Vec<Multiaddr>)>)> {
         let namespace = namespace.into_namespace()?;
-        let (tx, rx) = oneshot::channel();
         self.connexa
-            .to_task
-            .clone()
-            .send(
-                RendezvousCommand::Discover {
-                    namespace,
-                    peer_id,
-                    cookie,
-                    ttl,
-                    resp: tx,
-                }
-                .into(),
-            )
+            .send_result_request(|resp| RendezvousCommand::Discover {
+                namespace,
+                peer_id,
+                cookie,
+                ttl,
+                resp,
+            })
             .await
-            .map_err(|_| Error::ChannelClosed)?;
-
-        rx.await.map_err(|_| Error::ChannelClosed)?
     }
 }
 

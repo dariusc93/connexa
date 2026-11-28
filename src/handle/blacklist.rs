@@ -1,8 +1,7 @@
-use crate::error::{ConnexaResult, Error};
+use crate::error::ConnexaResult;
 use crate::handle::Connexa;
 use crate::prelude::PeerId;
 use crate::types::BlacklistCommand;
-use futures::channel::oneshot;
 
 pub struct ConnexaBlacklist<'a, T, K> {
     connexa: &'a Connexa<T, K>,
@@ -26,37 +25,22 @@ where
 
     /// Adds a peer to the blacklist.
     pub async fn add(&self, peer_id: PeerId) -> ConnexaResult<()> {
-        let (tx, rx) = oneshot::channel();
         self.connexa
-            .to_task
-            .clone()
-            .send(BlacklistCommand::Add { peer_id, resp: tx }.into())
+            .send_result_request(|resp| BlacklistCommand::Add { peer_id, resp })
             .await
-            .map_err(|_| Error::ChannelClosed)?;
-        rx.await.map_err(|_| Error::ChannelClosed)?
     }
 
     /// Removes a peer from the blacklist.
     pub async fn remove(&self, peer_id: PeerId) -> ConnexaResult<()> {
-        let (tx, rx) = oneshot::channel();
         self.connexa
-            .to_task
-            .clone()
-            .send(BlacklistCommand::Remove { peer_id, resp: tx }.into())
+            .send_result_request(|resp| BlacklistCommand::Remove { peer_id, resp })
             .await
-            .map_err(|_| Error::ChannelClosed)?;
-        rx.await.map_err(|_| Error::ChannelClosed)?
     }
 
     /// Retrieves the list of blacklisted peers.
     pub async fn list(&self) -> ConnexaResult<Vec<PeerId>> {
-        let (tx, rx) = oneshot::channel();
         self.connexa
-            .to_task
-            .clone()
-            .send(BlacklistCommand::List { resp: tx }.into())
+            .send_result_request(|resp| BlacklistCommand::List { resp })
             .await
-            .map_err(|_| Error::ChannelClosed)?;
-        rx.await.map_err(|_| Error::ChannelClosed)?
     }
 }

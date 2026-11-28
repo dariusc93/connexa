@@ -1,8 +1,7 @@
-use crate::error::{ConnexaResult, Error};
+use crate::error::ConnexaResult;
 use crate::handle::Connexa;
 use crate::types::StreamCommand;
 use bytes::Bytes;
-use futures::channel::oneshot;
 use libp2p::{PeerId, StreamProtocol};
 
 pub struct ConnexaStream<'a, T, K> {
@@ -30,28 +29,16 @@ where
         &self,
         protocol: StreamProtocol,
     ) -> ConnexaResult<libp2p_stream::IncomingStreams> {
-        let (tx, rx) = oneshot::channel();
         self.connexa
-            .to_task
-            .clone()
-            .send(StreamCommand::NewStream { protocol, resp: tx }.into())
+            .send_result_request(|resp| StreamCommand::NewStream { protocol, resp })
             .await
-            .map_err(|_| Error::ChannelClosed)?;
-
-        rx.await.map_err(|_| Error::ChannelClosed)?
     }
 
     /// Gets a control handle for managing streams
     pub async fn control_handle(&self) -> ConnexaResult<libp2p_stream::Control> {
-        let (tx, rx) = oneshot::channel();
         self.connexa
-            .to_task
-            .clone()
-            .send(StreamCommand::ControlHandle { resp: tx }.into())
+            .send_result_request(|resp| StreamCommand::ControlHandle { resp })
             .await
-            .map_err(|_| Error::ChannelClosed)?;
-
-        rx.await.map_err(|_| Error::ChannelClosed)?
     }
 
     /// Opens a stream with the specified protocol

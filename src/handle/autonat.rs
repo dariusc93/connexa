@@ -1,7 +1,6 @@
-use crate::error::{ConnexaResult, Error};
+use crate::error::ConnexaResult;
 use crate::handle::Connexa;
 use crate::types::AutonatCommand;
-use futures::channel::oneshot;
 use libp2p::autonat::NatStatus;
 use libp2p::{Multiaddr, PeerId};
 
@@ -27,26 +26,16 @@ where
 
     /// Returns the assumed public address of the local node.
     pub async fn public_address(&self) -> ConnexaResult<Option<Multiaddr>> {
-        let (tx, rx) = oneshot::channel();
         self.connexa
-            .to_task
-            .clone()
-            .send(AutonatCommand::PublicAddress { resp: tx }.into())
+            .send_result_request(|resp| AutonatCommand::PublicAddress { resp })
             .await
-            .map_err(|_| Error::ChannelClosed)?;
-        rx.await.map_err(|_| Error::ChannelClosed)?
     }
 
     /// Returns the current NAT status of the local node
     pub async fn nat_status(&self) -> ConnexaResult<NatStatus> {
-        let (tx, rx) = oneshot::channel();
         self.connexa
-            .to_task
-            .clone()
-            .send(AutonatCommand::NatStatus { resp: tx }.into())
+            .send_result_request(|resp| AutonatCommand::NatStatus { resp })
             .await
-            .map_err(|_| Error::ChannelClosed)?;
-        rx.await.map_err(|_| Error::ChannelClosed)?
     }
 
     /// Adds a peer to the list of servers used for probes.
@@ -55,50 +44,29 @@ where
         peer_id: PeerId,
         address: Option<Multiaddr>,
     ) -> ConnexaResult<()> {
-        let (tx, rx) = oneshot::channel();
         self.connexa
-            .to_task
-            .clone()
-            .send(
-                AutonatCommand::AddServer {
-                    peer: peer_id,
-                    address,
-                    resp: tx,
-                }
-                .into(),
-            )
+            .send_result_request(|resp| AutonatCommand::AddServer {
+                peer: peer_id,
+                address,
+                resp,
+            })
             .await
-            .map_err(|_| Error::ChannelClosed)?;
-        rx.await.map_err(|_| Error::ChannelClosed)?
     }
 
     /// Remove a peer from the list of servers.
     pub async fn remove_server(&self, peer_id: PeerId) -> ConnexaResult<()> {
-        let (tx, rx) = oneshot::channel();
         self.connexa
-            .to_task
-            .clone()
-            .send(
-                AutonatCommand::RemoveServer {
-                    peer: peer_id,
-                    resp: tx,
-                }
-                .into(),
-            )
+            .send_result_request(|resp| AutonatCommand::RemoveServer {
+                peer: peer_id,
+                resp,
+            })
             .await
-            .map_err(|_| Error::ChannelClosed)?;
-        rx.await.map_err(|_| Error::ChannelClosed)?
     }
 
     /// Probes a specific address for external reachability
     pub async fn probe(&self, address: Multiaddr) -> ConnexaResult<()> {
-        let (tx, rx) = oneshot::channel();
         self.connexa
-            .to_task
-            .clone()
-            .send(AutonatCommand::Probe { address, resp: tx }.into())
+            .send_result_request(|resp| AutonatCommand::Probe { address, resp })
             .await
-            .map_err(|_| Error::ChannelClosed)?;
-        rx.await.map_err(|_| Error::ChannelClosed)?
     }
 }

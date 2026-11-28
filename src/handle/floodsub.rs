@@ -1,9 +1,8 @@
-use crate::error::{ConnexaResult, Error};
+use crate::error::ConnexaResult;
 use crate::handle::Connexa;
 use crate::types::{FloodsubCommand, FloodsubEvent, PubsubFloodsubPublish};
 use bytes::Bytes;
 use futures::StreamExt;
-use futures::channel::oneshot;
 use futures::stream::BoxStream;
 use libp2p::PeerId;
 use libp2p::floodsub::Topic;
@@ -31,44 +30,26 @@ where
     /// Subscribes to a topic in the floodsub network
     pub async fn subscribe(&self, topic: impl IntoTopic) -> ConnexaResult<()> {
         let topic = topic.into_topic();
-        let (tx, rx) = oneshot::channel();
-
         self.connexa
-            .to_task
-            .clone()
-            .send(FloodsubCommand::Subscribe { topic, resp: tx }.into())
+            .send_result_request(|resp| FloodsubCommand::Subscribe { topic, resp })
             .await
-            .map_err(|_| Error::ChannelClosed)?;
-
-        rx.await.map_err(|_| Error::ChannelClosed)?
     }
 
     /// Adds a new node to the partial view of the floodsub network.
     pub async fn add_node_to_partial_view(&self, peer_id: PeerId) -> ConnexaResult<()> {
-        let (tx, rx) = oneshot::channel();
-
         self.connexa
-            .to_task
-            .clone()
-            .send(FloodsubCommand::AddNodeToPartialView { peer_id, resp: tx }.into())
+            .send_result_request(|resp| FloodsubCommand::AddNodeToPartialView { peer_id, resp })
             .await
-            .map_err(|_| Error::ChannelClosed)?;
-
-        rx.await.map_err(|_| Error::ChannelClosed)?
     }
 
     /// Removes a node from the partial view of the floodsub network.
     pub async fn remove_node_from_partial_view(&self, peer_id: PeerId) -> ConnexaResult<()> {
-        let (tx, rx) = oneshot::channel();
-
         self.connexa
-            .to_task
-            .clone()
-            .send(FloodsubCommand::RemoveNodeFromPartialView { peer_id, resp: tx }.into())
+            .send_result_request(|resp| FloodsubCommand::RemoveNodeFromPartialView {
+                peer_id,
+                resp,
+            })
             .await
-            .map_err(|_| Error::ChannelClosed)?;
-
-        rx.await.map_err(|_| Error::ChannelClosed)?
     }
 
     /// Creates a listener for a specific topic that returns a stream of pubsub events
@@ -77,33 +58,18 @@ where
         topic: impl IntoTopic,
     ) -> ConnexaResult<BoxStream<'static, FloodsubEvent>> {
         let topic = topic.into_topic();
-        let (tx, rx) = oneshot::channel();
-
         self.connexa
-            .to_task
-            .clone()
-            .send(FloodsubCommand::FloodsubListener { topic, resp: tx }.into())
+            .send_result_request(|resp| FloodsubCommand::FloodsubListener { topic, resp })
             .await
-            .map_err(|_| Error::ChannelClosed)?;
-
-        rx.await
-            .map_err(|_| Error::ChannelClosed)?
-            .map(|rx| rx.boxed())
+            .map(StreamExt::boxed)
     }
 
     /// Unsubscribes from a topic in the floodsub network
     pub async fn unsubscribe(&self, topic: impl IntoTopic) -> ConnexaResult<()> {
         let topic = topic.into_topic();
-        let (tx, rx) = oneshot::channel();
-
         self.connexa
-            .to_task
-            .clone()
-            .send(FloodsubCommand::Unsubscribe { topic, resp: tx }.into())
+            .send_result_request(|resp| FloodsubCommand::Unsubscribe { topic, resp })
             .await
-            .map_err(|_| Error::ChannelClosed)?;
-
-        rx.await.map_err(|_| Error::ChannelClosed)?
     }
 
     /// Publishes a message to a single topic in the floodsub network
@@ -114,18 +80,11 @@ where
     ) -> ConnexaResult<()> {
         let topic = topic.into_topic();
         let data = message.into();
-        let (tx, rx) = oneshot::channel();
-
         self.connexa
-            .to_task
-            .clone()
-            .send(
-                FloodsubCommand::Publish(PubsubFloodsubPublish::Publish { topic, data }, tx).into(),
-            )
+            .send_result_request(|resp| {
+                FloodsubCommand::Publish(PubsubFloodsubPublish::Publish { topic, data }, resp)
+            })
             .await
-            .map_err(|_| Error::ChannelClosed)?;
-
-        rx.await.map_err(|_| Error::ChannelClosed)?
     }
 
     /// Publishes a message to any peers in a single topic, regardless if they're subscribed
@@ -136,19 +95,11 @@ where
     ) -> ConnexaResult<()> {
         let topic = topic.into_topic();
         let data = message.into();
-        let (tx, rx) = oneshot::channel();
-
         self.connexa
-            .to_task
-            .clone()
-            .send(
-                FloodsubCommand::Publish(PubsubFloodsubPublish::PublishAny { topic, data }, tx)
-                    .into(),
-            )
+            .send_result_request(|resp| {
+                FloodsubCommand::Publish(PubsubFloodsubPublish::PublishAny { topic, data }, resp)
+            })
             .await
-            .map_err(|_| Error::ChannelClosed)?;
-
-        rx.await.map_err(|_| Error::ChannelClosed)?
     }
 
     /// Publishes the same message to multiple topics in the floodsub network
@@ -162,19 +113,11 @@ where
             .map(|t| t.into_topic())
             .collect::<Vec<_>>();
         let data = message.into();
-        let (tx, rx) = oneshot::channel();
-
         self.connexa
-            .to_task
-            .clone()
-            .send(
-                FloodsubCommand::Publish(PubsubFloodsubPublish::PublishMany { topics, data }, tx)
-                    .into(),
-            )
+            .send_result_request(|resp| {
+                FloodsubCommand::Publish(PubsubFloodsubPublish::PublishMany { topics, data }, resp)
+            })
             .await
-            .map_err(|_| Error::ChannelClosed)?;
-
-        rx.await.map_err(|_| Error::ChannelClosed)?
     }
 
     /// Publishes the same message to any peers in multiple topics, regardless if they're subscribed
@@ -188,22 +131,14 @@ where
             .map(|t| t.into_topic())
             .collect::<Vec<_>>();
         let data = message.into();
-        let (tx, rx) = oneshot::channel();
-
         self.connexa
-            .to_task
-            .clone()
-            .send(
+            .send_result_request(|resp| {
                 FloodsubCommand::Publish(
                     PubsubFloodsubPublish::PublishManyAny { topics, data },
-                    tx,
+                    resp,
                 )
-                .into(),
-            )
+            })
             .await
-            .map_err(|_| Error::ChannelClosed)?;
-
-        rx.await.map_err(|_| Error::ChannelClosed)?
     }
 }
 
