@@ -431,9 +431,8 @@ where
             }
             ConnectionEvent::LocalProtocolsChange(change) => {
                 for handler in &mut self.handlers {
-                    handler.on_connection_event(ConnectionEvent::LocalProtocolsChange(
-                        change.clone(),
-                    ));
+                    handler
+                        .on_connection_event(ConnectionEvent::LocalProtocolsChange(change.clone()));
                 }
             }
             ConnectionEvent::RemoteProtocolsChange(change) => {
@@ -605,7 +604,10 @@ mod tests {
         assert!(!map.contains_key("missing"));
         assert_eq!(map.first().map(|(k, _)| *k), Some("first"));
         assert_eq!(map.first_mut().map(|(k, _)| *k), Some("first"));
-        assert_eq!(map.keys().copied().collect::<Vec<_>>(), vec!["first", "second"]);
+        assert_eq!(
+            map.keys().copied().collect::<Vec<_>>(),
+            vec!["first", "second"]
+        );
         assert!(map.get("second").is_some());
         assert!(map.get_mut("second").is_some());
     }

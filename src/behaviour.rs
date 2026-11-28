@@ -9,11 +9,11 @@ pub mod dummy;
 pub mod peer_store;
 #[cfg(feature = "request-response")]
 pub mod request_response;
-#[cfg(feature = "request-response")]
-mod rr_man;
 
 pub use behaviour_map::BehaviourMap;
 
+#[cfg(feature = "request-response")]
+use libp2p::StreamProtocol;
 #[cfg(feature = "autonat")]
 use libp2p::autonat;
 #[cfg(feature = "dcutr")]
@@ -106,29 +106,8 @@ where
     #[cfg(feature = "autonat")]
     pub autonat_v2_server: Toggle<autonat::v2::server::Behaviour>,
 
-    // TODO: Write a macro or behaviour to support multiple request-response behaviour
     #[cfg(feature = "request-response")]
-    pub rr_man: Toggle<rr_man::Behaviour>,
-    #[cfg(feature = "request-response")]
-    pub rr_1: Toggle<request_response::Behaviour>,
-    #[cfg(feature = "request-response")]
-    pub rr_2: Toggle<request_response::Behaviour>,
-    #[cfg(feature = "request-response")]
-    pub rr_3: Toggle<request_response::Behaviour>,
-    #[cfg(feature = "request-response")]
-    pub rr_4: Toggle<request_response::Behaviour>,
-    #[cfg(feature = "request-response")]
-    pub rr_5: Toggle<request_response::Behaviour>,
-    #[cfg(feature = "request-response")]
-    pub rr_6: Toggle<request_response::Behaviour>,
-    #[cfg(feature = "request-response")]
-    pub rr_7: Toggle<request_response::Behaviour>,
-    #[cfg(feature = "request-response")]
-    pub rr_8: Toggle<request_response::Behaviour>,
-    #[cfg(feature = "request-response")]
-    pub rr_9: Toggle<request_response::Behaviour>,
-    #[cfg(feature = "request-response")]
-    pub rr_0: Toggle<request_response::Behaviour>,
+    pub request_response: Toggle<BehaviourMap<StreamProtocol, request_response::Behaviour>>,
 
     // custom behaviour
     pub custom: Toggle<C>,
@@ -349,8 +328,32 @@ where
             .map(peer_store::Behaviour::new)
             .into();
 
-        #[allow(unused_mut)]
-        let mut behaviour = Behaviour {
+        #[cfg(feature = "request-response")]
+        let mut request_response = Toggle::from(None);
+
+        #[cfg(feature = "request-response")]
+        if protocols.request_response {
+            let mut existing_protocol: indexmap::IndexMap<libp2p::StreamProtocol, _> =
+                indexmap::IndexMap::new();
+
+            for config in config.request_response_config {
+                let protocol = libp2p::StreamProtocol::try_from_owned(config.protocol.clone())
+                    .map_err(std::io::Error::other)?;
+
+                if existing_protocol.contains_key(&protocol) {
+                    tracing::warn!(%protocol, "request-response protocol is already registered");
+                    continue;
+                };
+
+                existing_protocol.insert(protocol, request_response::Behaviour::new(config));
+            }
+
+            if !existing_protocol.is_empty() {
+                request_response = Toggle::from(Some(BehaviourMap::new(existing_protocol)))
+            }
+        }
+
+        let behaviour = Behaviour {
             allow_list,
             deny_list,
             connection_limits,
@@ -394,148 +397,8 @@ where
             #[cfg(feature = "rendezvous")]
             rendezvous_server,
             #[cfg(feature = "request-response")]
-            rr_man: Toggle::from(None),
-            #[cfg(feature = "request-response")]
-            rr_0: Toggle::from(None),
-            #[cfg(feature = "request-response")]
-            rr_1: Toggle::from(None),
-            #[cfg(feature = "request-response")]
-            rr_2: Toggle::from(None),
-            #[cfg(feature = "request-response")]
-            rr_3: Toggle::from(None),
-            #[cfg(feature = "request-response")]
-            rr_4: Toggle::from(None),
-            #[cfg(feature = "request-response")]
-            rr_5: Toggle::from(None),
-            #[cfg(feature = "request-response")]
-            rr_6: Toggle::from(None),
-            #[cfg(feature = "request-response")]
-            rr_7: Toggle::from(None),
-            #[cfg(feature = "request-response")]
-            rr_8: Toggle::from(None),
-            #[cfg(feature = "request-response")]
-            rr_9: Toggle::from(None),
+            request_response,
         };
-
-        #[cfg(feature = "request-response")]
-        {
-            let mut existing_protocol: indexmap::IndexMap<libp2p::StreamProtocol, _> =
-                indexmap::IndexMap::new();
-
-            for (index, config) in config.request_response_config.iter().enumerate() {
-                let protocol = libp2p::StreamProtocol::try_from_owned(config.protocol.clone())
-                    .map_err(std::io::Error::other)?;
-                if existing_protocol.contains_key(&protocol) {
-                    tracing::warn!(%protocol, "request-response protocol is already registered");
-                    continue;
-                };
-
-                match index {
-                    0 => {
-                        if behaviour.rr_0.is_enabled() {
-                            continue;
-                        }
-                        behaviour.rr_0 = protocols
-                            .request_response
-                            .then(|| request_response::Behaviour::new(config.clone()))
-                            .into();
-                    }
-                    1 => {
-                        if behaviour.rr_1.is_enabled() {
-                            continue;
-                        }
-                        behaviour.rr_1 = protocols
-                            .request_response
-                            .then(|| request_response::Behaviour::new(config.clone()))
-                            .into();
-                    }
-                    2 => {
-                        if behaviour.rr_2.is_enabled() {
-                            continue;
-                        }
-                        behaviour.rr_2 = protocols
-                            .request_response
-                            .then(|| request_response::Behaviour::new(config.clone()))
-                            .into();
-                    }
-                    3 => {
-                        if behaviour.rr_3.is_enabled() {
-                            continue;
-                        }
-                        behaviour.rr_3 = protocols
-                            .request_response
-                            .then(|| request_response::Behaviour::new(config.clone()))
-                            .into();
-                    }
-                    4 => {
-                        if behaviour.rr_4.is_enabled() {
-                            continue;
-                        }
-                        behaviour.rr_4 = protocols
-                            .request_response
-                            .then(|| request_response::Behaviour::new(config.clone()))
-                            .into();
-                    }
-                    5 => {
-                        if behaviour.rr_5.is_enabled() {
-                            continue;
-                        }
-                        behaviour.rr_5 = protocols
-                            .request_response
-                            .then(|| request_response::Behaviour::new(config.clone()))
-                            .into();
-                    }
-                    6 => {
-                        if behaviour.rr_6.is_enabled() {
-                            continue;
-                        }
-                        behaviour.rr_6 = protocols
-                            .request_response
-                            .then(|| request_response::Behaviour::new(config.clone()))
-                            .into();
-                    }
-                    7 => {
-                        if behaviour.rr_7.is_enabled() {
-                            continue;
-                        }
-                        behaviour.rr_7 = protocols
-                            .request_response
-                            .then(|| request_response::Behaviour::new(config.clone()))
-                            .into();
-                    }
-                    8 => {
-                        if behaviour.rr_8.is_enabled() {
-                            continue;
-                        }
-                        behaviour.rr_8 = protocols
-                            .request_response
-                            .then(|| request_response::Behaviour::new(config.clone()))
-                            .into();
-                    }
-                    9 => {
-                        if behaviour.rr_9.is_enabled() {
-                            continue;
-                        }
-                        behaviour.rr_9 = protocols
-                            .request_response
-                            .then(|| request_response::Behaviour::new(config.clone()))
-                            .into();
-                    }
-                    _ => {
-                        tracing::warn!(
-                            "local node can only support up to 10 request-response protocols at this time."
-                        );
-                        break;
-                    }
-                }
-
-                existing_protocol.insert(protocol, index);
-            }
-
-            if !existing_protocol.is_empty() {
-                behaviour.rr_man = Toggle::from(Some(rr_man::Behaviour::new(existing_protocol)))
-            }
-        }
 
         Ok((behaviour, transport))
     }
@@ -545,24 +408,10 @@ where
         &mut self,
         protocol: Option<libp2p::StreamProtocol>,
     ) -> Option<&mut request_response::Behaviour> {
-        let Some(protocol) = protocol else {
-            return self.rr_0.as_mut();
-        };
-
-        let manager = self.rr_man.as_ref()?;
-        let index = manager.get_protocol(protocol)?;
-        match index {
-            0 => self.rr_0.as_mut(),
-            1 => self.rr_1.as_mut(),
-            2 => self.rr_2.as_mut(),
-            3 => self.rr_3.as_mut(),
-            4 => self.rr_4.as_mut(),
-            5 => self.rr_5.as_mut(),
-            6 => self.rr_6.as_mut(),
-            7 => self.rr_7.as_mut(),
-            8 => self.rr_8.as_mut(),
-            9 => self.rr_9.as_mut(),
-            _ => None,
+        let map = self.request_response.as_mut()?;
+        match protocol {
+            Some(protocol) => map.get_mut(&protocol),
+            None => map.first_mut().map(|(_, b)| b),
         }
     }
 }

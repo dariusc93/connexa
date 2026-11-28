@@ -603,14 +603,8 @@ where
     }
 
     /// Enables request response.
-    /// Note: At this time, this option will only support up to 10 request-response behaviours.
-    ///       with any additional being ignored. Additionally, any duplicated protocols that are
-    ///       provided will be ignored.
     #[cfg(feature = "request-response")]
     pub fn with_request_response(mut self, mut config: Vec<RequestResponseConfig>) -> Self {
-        if config.len() > 10 {
-            config.truncate(10);
-        }
         self.protocols.request_response = true;
         if config.is_empty() {
             config.push(RequestResponseConfig::default());
