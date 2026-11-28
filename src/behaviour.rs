@@ -4,12 +4,15 @@
 
 #[cfg(feature = "relay")]
 pub mod autorelay;
+pub mod behaviour_map;
 pub mod dummy;
 pub mod peer_store;
 #[cfg(feature = "request-response")]
 pub mod request_response;
 #[cfg(feature = "request-response")]
 mod rr_man;
+
+pub use behaviour_map::BehaviourMap;
 
 #[cfg(feature = "autonat")]
 use libp2p::autonat;
