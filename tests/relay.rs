@@ -131,3 +131,48 @@ async fn relay_connection_to_peer_exceed_data_restriction() -> std::io::Result<(
     assert!(!received_any_request);
     Ok(())
 }
+
+#[tokio::test]
+async fn relay_and_relay_server_handle_controls() {
+    use connexa::error::{Error, Protocol as ErrorProtocol};
+    use connexa::prelude::relay::server::Status as RelayServerStatus;
+
+    common::timeout(async {
+        let (disabled, _, _) = common::spawn_connexa_with_config(|builder| builder).await;
+        assert!(matches!(
+            disabled
+                .relay_server()
+                .change_status(RelayServerStatus::Enable)
+                .await,
+            Err(Error::Disabled {
+                protocol: ErrorProtocol::Relay
+            })
+        ));
+        assert!(matches!(
+            disabled.relay().reset_auto_relay().await,
+            Err(Error::Disabled {
+                protocol: ErrorProtocol::Autorelay
+            })
+        ));
+
+        let (enabled, _, _) = common::spawn_connexa_with_config(|builder| {
+            builder.with_relay().with_relay_server().with_autorelay()
+        })
+        .await;
+
+        let relay_handle = enabled.relay();
+        let relay_handle_copy = relay_handle;
+        relay_handle.disable_auto_relay().await.unwrap();
+        relay_handle_copy.enable_auto_relay().await.unwrap();
+        relay_handle.reset_auto_relay().await.unwrap();
+
+        let server_handle = enabled.relay_server();
+        let server_handle_copy = server_handle;
+        server_handle
+            .change_status(RelayServerStatus::Disable)
+            .await
+            .unwrap();
+        server_handle_copy.change_status(None).await.unwrap();
+    })
+    .await;
+}

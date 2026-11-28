@@ -1,6 +1,7 @@
 #[cfg(feature = "autonat")]
 mod autonat;
 mod blacklist;
+mod connection_limits;
 #[cfg(feature = "kad")]
 pub(crate) mod dht;
 #[cfg(feature = "floodsub")]
@@ -26,6 +27,7 @@ use crate::error::{ConnexaResult, Error};
 #[cfg(feature = "autonat")]
 use crate::handle::autonat::ConnexaAutonat;
 use crate::handle::blacklist::ConnexaBlacklist;
+use crate::handle::connection_limits::ConnexaConnectionLimits;
 #[cfg(feature = "kad")]
 use crate::handle::dht::ConnexaDht;
 #[cfg(feature = "floodsub")]
@@ -169,6 +171,11 @@ where
     /// Returns a handle to manage peer blacklist functionality
     pub fn blacklist(&self) -> ConnexaBlacklist<'_, T, K> {
         ConnexaBlacklist::new(self)
+    }
+
+    /// Returns a handle to manage connection limits
+    pub fn connection_limits(&self) -> ConnexaConnectionLimits<'_, T, K> {
+        ConnexaConnectionLimits::new(self)
     }
 
     /// Returns a handle to the peer store

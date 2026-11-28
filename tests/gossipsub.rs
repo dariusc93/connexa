@@ -121,12 +121,17 @@ async fn invalid_subscription_changes_return_errors() {
     common::timeout(async {
         let (node, _, _) =
             common::spawn_connexa_with_config(|builder| builder.with_gossipsub()).await;
+        assert!(node.gossipsub().subscribed().await.unwrap().is_empty());
         node.gossipsub().subscribe("topic").await.unwrap();
+        let subscribed = node.gossipsub().subscribed().await.unwrap();
+        assert_eq!(subscribed.len(), 1);
+        assert_eq!(subscribed[0].as_str(), "topic");
         assert!(matches!(
             node.gossipsub().subscribe("topic").await,
             Err(Error::Gossipsub(gossipsub::Error::AlreadySubscribed(topic))) if topic.as_str() == "topic"
         ));
         node.gossipsub().unsubscribe("topic").await.unwrap();
+        assert!(node.gossipsub().subscribed().await.unwrap().is_empty());
         assert!(matches!(
             node.gossipsub().unsubscribe("topic").await,
             Err(Error::Gossipsub(gossipsub::Error::NotSubscribed(topic))) if topic.as_str() == "topic"
@@ -143,6 +148,7 @@ async fn disabled_gossipsub_returns_errors() {
         for result in [
             node.gossipsub().subscribe("topic").await,
             node.gossipsub().unsubscribe("topic").await,
+            node.gossipsub().subscribed().await.map(|_| ()),
             node.gossipsub().listener("topic").await.map(|_| ()),
             node.gossipsub().peers("topic").await.map(|_| ()),
             node.gossipsub().publish("topic", "message").await,

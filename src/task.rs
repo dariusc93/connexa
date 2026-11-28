@@ -478,8 +478,9 @@ where
                 ConnectionLimitsCommand::Get { resp } => {
                     let Some(connection_limits) = swarm.behaviour_mut().connection_limits.as_mut()
                     else {
-                        let _ =
-                            resp.send(Err(std::io::Error::other("connection limits not enabled")));
+                        let _ = resp.send(Err(Error::Disabled {
+                            protocol: Protocol::Other("connection_limits"),
+                        }));
                         return;
                     };
 
@@ -489,8 +490,9 @@ where
                 ConnectionLimitsCommand::Set { limits, resp } => {
                     let Some(connection_limits) = swarm.behaviour_mut().connection_limits.as_mut()
                     else {
-                        let _ =
-                            resp.send(Err(std::io::Error::other("connection limits not enabled")));
+                        let _ = resp.send(Err(Error::Disabled {
+                            protocol: Protocol::Other("connection_limits"),
+                        }));
                         return;
                     };
 

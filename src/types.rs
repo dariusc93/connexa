@@ -27,8 +27,6 @@ use std::collections::HashSet;
 use std::convert::Infallible;
 use std::sync::Arc;
 
-type Result<T> = std::io::Result<T>;
-
 #[derive(Debug)]
 pub enum Command<T = ()> {
     Swarm(SwarmCommand),
@@ -325,11 +323,11 @@ pub enum GossipsubCommand {
 #[derive(Debug)]
 pub enum ConnectionLimitsCommand {
     Get {
-        resp: oneshot::Sender<Result<ConnectionLimits>>,
+        resp: oneshot::Sender<ConnexaResult<ConnectionLimits>>,
     },
     Set {
         limits: ConnectionLimits,
-        resp: oneshot::Sender<Result<()>>,
+        resp: oneshot::Sender<ConnexaResult<()>>,
     },
 }
 
@@ -478,6 +476,9 @@ pub enum AutoRelayCommand {
         resp: oneshot::Sender<ConnexaResult<()>>,
     },
     DisableAutoRelay {
+        resp: oneshot::Sender<ConnexaResult<()>>,
+    },
+    ResetAutoRelay {
         resp: oneshot::Sender<ConnexaResult<()>>,
     },
 }
@@ -677,7 +678,7 @@ pub struct FloodsubMessage {
 pub enum RelayServerCommand {
     StatusChanged {
         status: Option<libp2p::relay::Status>,
-        resp: oneshot::Sender<Result<()>>,
+        resp: oneshot::Sender<ConnexaResult<()>>,
     },
 }
 

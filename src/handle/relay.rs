@@ -7,6 +7,14 @@ pub struct ConnexaRelay<'a, T, K> {
     connexa: &'a Connexa<T, K>,
 }
 
+impl<'a, T, K> Copy for ConnexaRelay<'a, T, K> {}
+
+impl<'a, T, K> Clone for ConnexaRelay<'a, T, K> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
 impl<'a, T, K> ConnexaRelay<'a, T, K>
 where
     T: Send + Sync + 'static,
@@ -52,6 +60,12 @@ where
     pub async fn disable_auto_relay(&self) -> ConnexaResult<()> {
         self.connexa
             .send_result_request(|resp| AutoRelayCommand::DisableAutoRelay { resp })
+            .await
+    }
+
+    pub async fn reset_auto_relay(&self) -> ConnexaResult<()> {
+        self.connexa
+            .send_result_request(|resp| AutoRelayCommand::ResetAutoRelay { resp })
             .await
     }
 

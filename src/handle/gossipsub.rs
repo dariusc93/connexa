@@ -55,6 +55,13 @@ where
             .await
     }
 
+    /// Retrieves the list of topics the local node is currently subscribed to.
+    pub async fn subscribed(&self) -> ConnexaResult<Vec<TopicHash>> {
+        self.connexa
+            .send_result_request(|resp| GossipsubCommand::Subscribed { resp })
+            .await
+    }
+
     /// Retrieves a list of peers that are subscribed to a specified topic.
     pub async fn peers(&self, topic: impl IntoTopic) -> ConnexaResult<Vec<PeerId>> {
         let topic = topic.into_topic();

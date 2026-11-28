@@ -101,6 +101,18 @@ where
 
                 let _ = resp.send(Ok(()));
             }
+            AutoRelayCommand::ResetAutoRelay { resp } => {
+                let Some(autorelay) = swarm.behaviour_mut().autorelay.as_mut() else {
+                    let _ = resp.send(Err(Error::Disabled {
+                        protocol: Protocol::Autorelay,
+                    }));
+                    return;
+                };
+
+                autorelay.set_status(None);
+
+                let _ = resp.send(Ok(()));
+            }
             AutoRelayCommand::DisableRelays { resp } => {
                 let Some(autorelay) = swarm.behaviour_mut().autorelay.as_mut() else {
                     let _ = resp.send(Err(Error::Disabled {
@@ -196,9 +208,9 @@ where
         match command {
             RelayServerCommand::StatusChanged { status, resp } => {
                 let Some(relay) = swarm.behaviour_mut().relay.as_mut() else {
-                    let _ = resp.send(Err(std::io::Error::other(
-                        "relay server protocol is not enabled",
-                    )));
+                    let _ = resp.send(Err(Error::Disabled {
+                        protocol: Protocol::Relay,
+                    }));
                     return;
                 };
 

@@ -1,10 +1,18 @@
+use crate::error::ConnexaResult;
 use crate::handle::Connexa;
 use crate::types::RelayServerCommand;
 use libp2p::relay::Status as RelayServerStatus;
 
-#[derive(Copy, Clone)]
 pub struct ConnexaRelayServer<'a, T = (), K = crate::keystore::store::memory::MemoryKeystore> {
     connexa: &'a Connexa<T, K>,
+}
+
+impl<'a, T, K> Copy for ConnexaRelayServer<'a, T, K> {}
+
+impl<'a, T, K> Clone for ConnexaRelayServer<'a, T, K> {
+    fn clone(&self) -> Self {
+        *self
+    }
 }
 
 impl<'a, T, K> ConnexaRelayServer<'a, T, K>
@@ -18,10 +26,10 @@ where
     pub async fn change_status(
         &self,
         status: impl Into<Option<RelayServerStatus>>,
-    ) -> std::io::Result<()> {
+    ) -> ConnexaResult<()> {
         let status = status.into();
         self.connexa
-            .send_request(|resp| RelayServerCommand::StatusChanged { status, resp })
-            .await?
+            .send_result_request(|resp| RelayServerCommand::StatusChanged { status, resp })
+            .await
     }
 }
