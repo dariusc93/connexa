@@ -38,8 +38,21 @@ stream = ["dep:libp2p-stream"]
 mdns = ["libp2p/mdns"]
 
 keypair_base64_encoding = ["dep:base64"]
+cid = ["dep:cid"]
 
-dns = ["libp2p/dns", "dep:parking_lot", "dep:serde", "dep:serde_json", "dep:url", "dep:js-sys", "dep:web-sys"]
+dns = [
+    "libp2p/dns",
+    "dep:hickory-resolver",
+    "dep:parking_lot",
+    "dep:send_wrapper",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:url",
+    "dep:wasm-bindgen",
+    "dep:wasm-bindgen-futures",
+    "dep:js-sys",
+    "dep:web-sys",
+]
 tls = ["libp2p/tls"]
 noise = ["libp2p/noise"]
 tcp = ["libp2p/tcp"]
@@ -55,12 +68,12 @@ plaintext = []
 
 serde = ["dep:serde", "dep:serde_bytes", "web-time/serde"]
 fs = ["dep:cbor4ii", "serde"]
-indexeddb = ["dep:idb", "serde"]
+indexeddb = ["dep:idb", "dep:send_wrapper", "dep:serde-wasm-bindgen", "dep:wasm-bindgen", "serde"]
 redb = ["dep:redb", "dep:cbor4ii", "serde"]
 sqlite = ["dep:sqlx", "dep:cbor4ii", "serde"]
 
 webrtc = ["dep:libp2p-webrtc", "dep:libp2p-webrtc-websys", "dep:rustls"]
-websocket = ["libp2p/websocket", "rcgen", "dep:pem", "libp2p/websocket-websys"]
+websocket = ["libp2p/websocket", "dep:rcgen", "dep:pem", "libp2p/websocket-websys"]
 webtransport = ["libp2p/webtransport-websys"]
 
 [workspace]
@@ -69,7 +82,6 @@ members = ["examples/autorelay", "examples/browser-webrtc", "examples/custom-beh
 [workspace.dependencies]
 async-rt = "0.2.0"
 aes-gcm = "0.11.1"
-async-trait = { version = "0.1.89" }
 base64 = "0.22.1"
 bytes = "1.10.1"
 chacha20poly1305 = { version = "0.11.0", features = ["zeroize"] }
@@ -127,7 +139,6 @@ web-time = "1.1.0"
 
 [dependencies]
 async-rt = { workspace = true }
-async-trait.workspace = true
 aes-gcm = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
 bytes = { workspace = true }
@@ -135,15 +146,12 @@ chacha20poly1305 = { workspace = true }
 cid = { workspace = true, optional = true }
 either.workspace = true
 futures.workspace = true
-futures-timeout.workspace = true
 indexmap.workspace = true
 libp2p-allow-block-list.workspace = true
 libp2p-connection-limits.workspace = true
 libp2p-stream = { workspace = true, optional = true }
 other-error.workspace = true
-pem = { workspace = true, optional = true }
 pollable-map.workspace = true
-cbor4ii = { workspace = true, optional = true }
 rand.workspace = true
 serde = { features = ["derive"], workspace = true, optional = true }
 serde_bytes = { workspace = true, optional = true }
@@ -152,17 +160,27 @@ tracing = { workspace = true }
 web-time = { workspace = true }
 zeroize = { workspace = true }
 
+[dev-dependencies]
+futures-timeout.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rlimit.workspace = true
+
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+cbor4ii = { workspace = true, optional = true }
 futures-timer.workspace = true
+hickory-resolver = { workspace = true, optional = true }
 libp2p = { features = ["macros", "tokio", "serde"], workspace = true }
 libp2p-webrtc = { workspace = true, features = ["tokio"], optional = true }
-hickory-resolver.workspace = true
+pem = { workspace = true, optional = true }
 rcgen = { workspace = true, optional = true }
 redb = { workspace = true, optional = true }
-rlimit.workspace = true
 rustls = { workspace = true, optional = true }
 sqlx = { workspace = true, optional = true }
-tokio = { features = ["full"], workspace = true }
+tokio = { features = ["sync", "rt"], workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+tokio = { features = ["macros", "rt-multi-thread", "time", "fs"], workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 futures-timer = { workspace = true, features = ["wasm-bindgen"] }
@@ -172,14 +190,15 @@ js-sys = { workspace = true, optional = true }
 libp2p = { features = ["macros", "serde"], workspace = true }
 libp2p-webrtc-websys = { workspace = true, optional = true }
 parking_lot = { workspace = true, optional = true }
-send_wrapper = { workspace = true, features = ["futures"] }
-serde-wasm-bindgen.workspace = true
+send_wrapper = { workspace = true, features = ["futures"], optional = true }
+serde-wasm-bindgen = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
-tokio = { default-features = false, features = ["sync", "macros"], workspace = true }
+tokio = { default-features = false, features = ["sync"], workspace = true }
 url = { workspace = true, optional = true }
-wasm-bindgen.workspace = true
-wasm-bindgen-futures.workspace = true
+wasm-bindgen = { workspace = true, optional = true }
+wasm-bindgen-futures = { workspace = true, optional = true }
 web-sys = { workspace = true, optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+tokio = { default-features = false, features = ["macros"], workspace = true }
 wasm-bindgen-test = "0.3"

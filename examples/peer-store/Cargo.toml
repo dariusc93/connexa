@@ -8,6 +8,6 @@ publish = false
 release = false
 
 [dependencies]
-tokio.workspace = true
+tokio = { workspace = true, features = ["full"] }
 futures.workspace = true
 connexa = { path = "../../", default-features = false, features = ["ed25519", "yamux", "noise"] }

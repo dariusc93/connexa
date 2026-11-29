@@ -8,7 +8,7 @@ publish = false
 release = false
 
 [dependencies]
-tokio.workspace = true
+tokio = { workspace = true, features = ["full"] }
 futures.workspace = true
 connexa = { path = "../../", default-features = false, features = ["ed25519", "tcp", "quic", "yamux", "noise", "gossipsub"] }
 clap = { version = "4.5.39", features = ["derive"] }
