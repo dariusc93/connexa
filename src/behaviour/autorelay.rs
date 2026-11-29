@@ -415,9 +415,16 @@ impl Behaviour {
             ));
         }
 
-        self.cooldown_wakeup
+        if self
+            .cooldown_wakeup
             .as_mut()
             .is_some_and(|(_, timer)| timer.poll_unpin(cx).is_ready())
+        {
+            self.cooldown_wakeup = None;
+            return true;
+        }
+
+        false
     }
 
     fn determine_status_from_external_addresses(&mut self) {
@@ -2067,5 +2074,34 @@ mod tests {
         relay_client: relay::client::Behaviour,
         autorelay: autorelay::Behaviour,
         identify: identify::Behaviour,
+    }
+
+    #[tokio::test]
+    async fn early_cooldown_wakeup_rearms_instead_of_spinning() {
+        use futures_timer::Delay;
+        use std::task::{Context, Poll};
+        use std::time::Duration;
+        use web_time::Instant;
+
+        let mut behaviour = autorelay::Behaviour::default();
+        let peer_id = PeerId::random();
+        let deadline = Instant::now() + Duration::from_secs(60);
+
+        behaviour.reservation_cooldowns.insert(peer_id, deadline);
+
+        // Simulate a timer firing before the deadline has actually elapsed
+        let mut early_delay = Delay::new(Duration::ZERO);
+        (&mut early_delay).await;
+        behaviour.cooldown_wakeup = Some((deadline, early_delay));
+
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        let poll = behaviour.poll(&mut cx);
+        assert!(matches!(poll, Poll::Pending));
+        assert_eq!(
+            behaviour.cooldown_wakeup.as_ref().map(|(at, _)| *at),
+            Some(deadline)
+        );
     }
 }
