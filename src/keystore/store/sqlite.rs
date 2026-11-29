@@ -30,6 +30,7 @@ impl SqliteKeystore {
         let options = SqliteConnectOptions::from_str("sqlite::memory:").map_err(backend)?;
         let pool_options = SqlitePoolOptions::new()
             .min_connections(1)
+            .max_connections(1)
             .idle_timeout(None)
             .max_lifetime(None);
         Ok(Self::from_options(options, pool_options))
