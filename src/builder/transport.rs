@@ -4,7 +4,9 @@ use either::Either;
 use futures::future::Either as FutureEither;
 use libp2p::core::muxing::StreamMuxerBox;
 use libp2p::core::transport::Boxed;
-use libp2p::core::transport::dummy::{DummyStream, DummyTransport};
+#[cfg(any(not(target_arch = "wasm32"), all(feature = "noise", feature = "yamux")))]
+use libp2p::core::transport::dummy::DummyStream;
+use libp2p::core::transport::dummy::DummyTransport;
 #[allow(unused_imports)]
 use libp2p::core::transport::timeout::TransportTimeout;
 use libp2p::core::transport::upgrade::Version;
@@ -52,6 +54,27 @@ compile_error!(
     not(feature = "tcp")
 ))]
 compile_error!("the `websocket` feature requires the `tcp` feature on native targets");
+
+#[cfg(all(
+    target_arch = "wasm32",
+    feature = "yamux",
+    not(feature = "noise")
+))]
+compile_error!("the `yamux` feature requires the `noise` feature on wasm32 targets");
+
+#[cfg(all(
+    target_arch = "wasm32",
+    feature = "websocket",
+    not(all(feature = "noise", feature = "yamux"))
+))]
+compile_error!("the `websocket` feature requires `noise` and `yamux` on wasm32 targets");
+
+#[cfg(all(
+    target_arch = "wasm32",
+    feature = "relay",
+    not(all(feature = "noise", feature = "yamux"))
+))]
+compile_error!("the `relay` feature requires `noise` and `yamux` on wasm32 targets");
 
 pub struct TransportConfig {
     #[cfg(feature = "tcp")]
@@ -497,6 +520,7 @@ pub(crate) fn build_transport(
 }
 
 #[cfg(target_arch = "wasm32")]
+#[allow(unused_variables)]
 pub(crate) fn build_transport(
     keypair: &Keypair,
     relay: Option<ClientTransport>,
@@ -529,39 +553,49 @@ pub(crate) fn build_transport(
     #[cfg(feature = "webrtc")]
     use libp2p_webrtc_websys as webrtc_websys;
 
-    let transport = match enable_memory_transport {
-        true => Either::Left(MemoryTransport::new()),
-        false => Either::Right(DummyTransport::<DummyStream>::new()),
+    #[cfg(all(feature = "noise", feature = "yamux"))]
+    let transport = {
+        let transport = match enable_memory_transport {
+            true => Either::Left(MemoryTransport::new()),
+            false => Either::Right(DummyTransport::<DummyStream>::new()),
+        };
+
+        #[cfg(feature = "relay")]
+        let transport = match relay {
+            Some(relay) => Either::Left(OrTransport::new(relay, transport)),
+            None => Either::Right(transport),
+        };
+
+        let noise_config = libp2p::noise::Config::new(keypair).map_err(io::Error::other)?;
+        let yamux_config = libp2p::yamux::Config::default();
+
+        #[cfg(feature = "websocket")]
+        let transport = match enable_websocket | enable_secure_websocket {
+            true => {
+                let ws_transport = websocket_websys::Transport::default();
+                let transport = ws_transport.or_transport(transport);
+                Either::Left(transport)
+            }
+            false => Either::Right(transport),
+        };
+
+        transport
+            .upgrade(version.into())
+            .authenticate(noise_config)
+            .multiplex(yamux_config)
+            .timeout(timeout)
+            .boxed()
     };
 
-    #[cfg(feature = "relay")]
-    let transport = match relay {
-        Some(relay) => Either::Left(OrTransport::new(relay, transport)),
-        None => Either::Right(transport),
-    };
-
-    #[cfg(not(feature = "relay"))]
-    let _ = relay;
-
-    let noise_config = libp2p::noise::Config::new(keypair).map_err(io::Error::other)?;
-    let yamux_config = libp2p::yamux::Config::default();
-
-    #[cfg(feature = "websocket")]
-    let transport = match enable_websocket | enable_secure_websocket {
-        true => {
-            let ws_transport = websocket_websys::Transport::default();
-            let transport = ws_transport.or_transport(transport);
-            Either::Left(transport)
+    #[cfg(not(all(feature = "noise", feature = "yamux")))]
+    let transport = {
+        if enable_memory_transport {
+            return Err(crate::error::Error::InvalidConfig(
+                "memory transport requires `noise` and `yamux` features on wasm32".into(),
+            ));
         }
-        false => Either::Right(transport),
+        DummyTransport::<(PeerId, StreamMuxerBox)>::new().boxed()
     };
-
-    let transport = transport
-        .upgrade(version.into())
-        .authenticate(noise_config)
-        .multiplex(yamux_config)
-        .timeout(timeout)
-        .boxed();
 
     #[cfg(feature = "webtransport")]
     let transport = match enable_webtransport {
