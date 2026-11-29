@@ -646,7 +646,7 @@ where
             return Poll::Ready(());
         }
 
-        if self.cleanup_timer.poll_unpin(cx).is_ready() {
+        while self.cleanup_timer.poll_unpin(cx).is_ready() {
             let interval = self.cleanup_interval;
             self.cleanup_timer.reset(interval);
             #[cfg(feature = "gossipsub")]
