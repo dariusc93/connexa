@@ -161,9 +161,11 @@ pub mod prelude {
 
     #[cfg(feature = "autonat")]
     pub mod autonat {
+        pub use libp2p::autonat::NatStatus;
+
         pub mod v1 {
             pub use libp2p::autonat::v1::{
-                Config, Event, InboundFailure, InboundProbeError, InboundProbeEvent,
+                Config, Event, InboundFailure, InboundProbeError, InboundProbeEvent, NatStatus,
             };
         }
 
