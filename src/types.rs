@@ -551,7 +551,7 @@ pub enum RendezvousCommand {
         namespace: Option<libp2p::rendezvous::Namespace>,
         peer_id: PeerId,
         cookie: Option<Cookie>,
-        ttl: Option<u64>,
+        limit: Option<u64>,
         resp: oneshot::Sender<RendezvousDiscoverResponse>,
     },
 }

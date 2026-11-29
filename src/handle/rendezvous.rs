@@ -66,12 +66,12 @@ where
             .await
     }
 
-    /// Discovers peers in a namespace.
+    /// Discovers peers in a namespace with an optional result limit and pagination cookie.
     pub async fn discovery(
         &self,
         peer_id: PeerId,
         namespace: impl IntoNamespace,
-        ttl: Option<u64>,
+        limit: Option<u64>,
         cookie: Option<Cookie>,
     ) -> ConnexaResult<(Cookie, Vec<(PeerId, Vec<Multiaddr>)>)> {
         let namespace = namespace.into_namespace()?;
@@ -80,7 +80,7 @@ where
                 namespace,
                 peer_id,
                 cookie,
-                ttl,
+                limit,
                 resp,
             })
             .await

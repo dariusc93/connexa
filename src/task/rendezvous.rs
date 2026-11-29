@@ -60,16 +60,16 @@ where
                 namespace,
                 peer_id,
                 cookie,
-                ttl,
+                limit,
                 resp,
             } => {
                 let key = (peer_id, namespace);
                 if let Some(queue) = self.pending_rendezvous_discover.get_mut(&key) {
-                    queue.push_back((cookie, ttl, resp));
+                    queue.push_back((cookie, limit, resp));
                     return;
                 }
 
-                if let Err(error) = self.start_rendezvous_discovery(&key, cookie.clone(), ttl) {
+                if let Err(error) = self.start_rendezvous_discovery(&key, cookie.clone(), limit) {
                     let _ = resp.send(Err(error));
                     return;
                 }
@@ -77,7 +77,7 @@ where
                 self.pending_rendezvous_discover
                     .entry(key)
                     .or_default()
-                    .push_back((cookie, ttl, resp));
+                    .push_back((cookie, limit, resp));
             }
         }
     }
@@ -86,7 +86,7 @@ where
         &mut self,
         key: &(libp2p::PeerId, Option<libp2p::rendezvous::Namespace>),
         cookie: Option<libp2p::rendezvous::Cookie>,
-        ttl: Option<u64>,
+        limit: Option<u64>,
     ) -> ConnexaResult<()> {
         let swarm = self.swarm.as_mut().expect("swarm is active");
         let Some(rendezvous) = swarm.behaviour_mut().rendezvous_client.as_mut() else {
@@ -95,7 +95,7 @@ where
             });
         };
 
-        rendezvous.discover(key.1.clone(), cookie, ttl, key.0);
+        rendezvous.discover(key.1.clone(), cookie, limit, key.0);
         Ok(())
     }
 
@@ -112,8 +112,8 @@ where
             let _ = response.send(result);
         }
 
-        while let Some((cookie, ttl, _)) = queue.front() {
-            match self.start_rendezvous_discovery(&key, cookie.clone(), *ttl) {
+        while let Some((cookie, limit, _)) = queue.front() {
+            match self.start_rendezvous_discovery(&key, cookie.clone(), *limit) {
                 Ok(()) => {
                     self.pending_rendezvous_discover.insert(key, queue);
                     return;
