@@ -665,3 +665,24 @@ async fn test_builder_type_transitions() {
     assert_eq!(rx.await.unwrap(), 11);
     assert!(!node.keychain().is_disabled());
 }
+
+#[cfg_attr(not(target_arch = "wasm32"), tokio::test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+async fn test_command_burst_beyond_poll_limit() {
+    let node = spawn_connexa_with_default_key().await;
+    let random_peer = PeerId::random();
+
+    // Exceed the 64-command per-poll cap to ensure ConnexaTask reschedules and drains the rest
+    const COUNT: usize = 150;
+    let futures: Vec<_> = (0..COUNT)
+        .map(|_| async { node.swarm().is_connected(random_peer).await.unwrap() })
+        .collect();
+
+    let results = futures::future::join_all(futures)
+        .timeout(common::DEFAULT_TIMEOUT)
+        .await
+        .expect("all queued commands should complete across poll bursts");
+
+    assert_eq!(results.len(), COUNT);
+    assert!(results.into_iter().all(|connected| !connected));
+}

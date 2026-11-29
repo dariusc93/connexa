@@ -76,10 +76,11 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-const MAX_POLLABLE_BURST: usize = 64;
+const MAX_POLL_BURST: usize = 64;
 
 enum SwarmPoll {
     Done,
+    LimitReached,
     Progressed,
     Idle,
 }
@@ -656,16 +657,19 @@ where
     where
         X: Unpin,
     {
-        let mut progressed = false;
+        let mut count = 0;
         loop {
             match self.swarm.poll_next_unpin(cx) {
                 Poll::Ready(Some(event)) => {
-                    progressed = true;
                     self.process_swarm_event(event);
+                    count += 1;
+                    if count >= MAX_POLL_BURST {
+                        return SwarmPoll::LimitReached;
+                    }
                 }
                 Poll::Ready(None) => return SwarmPoll::Done,
                 Poll::Pending => {
-                    return if progressed {
+                    return if count > 0 {
                         SwarmPoll::Progressed
                     } else {
                         SwarmPoll::Idle
@@ -718,17 +722,28 @@ where
             self.connection_listeners.retain(|ch| !ch.is_closed());
         }
 
+        let mut should_wake = false;
+
+        let mut command_count = 0;
         while let Poll::Ready(Some(command)) = self.command_receiver.poll_next_unpin(cx) {
             self.process_command(command);
+            command_count += 1;
+            if command_count >= MAX_POLL_BURST {
+                should_wake = true;
+                break;
+            }
         }
 
-        // Note: could probably poll in burst instead so we could continue making progress in this future
-        //       while reducing long activities
-        if matches!(self.poll_swarm(cx), SwarmPoll::Done) {
-            return Poll::Ready(());
+        let mut swarm_hit_limit = false;
+        match self.poll_swarm(cx) {
+            SwarmPoll::Done => return Poll::Ready(()),
+            SwarmPoll::LimitReached => {
+                swarm_hit_limit = true;
+                should_wake = true;
+            }
+            SwarmPoll::Progressed | SwarmPoll::Idle => {}
         }
 
-        let mut pollable_hit_limit = false;
         {
             let this = &mut *self;
             if let Some(swarm) = this.swarm.as_mut() {
@@ -737,22 +752,20 @@ where
                     .is_ready()
                 {
                     count += 1;
-                    if count >= MAX_POLLABLE_BURST {
-                        pollable_hit_limit = true;
+                    if count >= MAX_POLL_BURST {
+                        should_wake = true;
                         break;
                     }
                 }
             }
         }
 
-        match self.poll_swarm(cx) {
-            SwarmPoll::Done => return Poll::Ready(()),
-            SwarmPoll::Progressed => cx.waker().wake_by_ref(),
-            SwarmPoll::Idle => {}
-        }
-
-        if pollable_hit_limit {
-            cx.waker().wake_by_ref();
+        if !swarm_hit_limit {
+            match self.poll_swarm(cx) {
+                SwarmPoll::Done => return Poll::Ready(()),
+                SwarmPoll::LimitReached | SwarmPoll::Progressed => should_wake = true,
+                SwarmPoll::Idle => {}
+            }
         }
 
         while let Poll::Ready(Some(())) = self.peerstore_ops.poll_next_unpin(cx) {}
@@ -922,6 +935,10 @@ where
                 Ok(_) => tracing::info!(?key, "dht add provider record success"),
                 Err(e) => tracing::error!(?key, ?e, "dht add provider record failed"),
             }
+        }
+
+        if should_wake {
+            cx.waker().wake_by_ref();
         }
 
         Poll::Pending
