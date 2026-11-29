@@ -327,6 +327,7 @@ impl<S: Keystore> Keychain<S> {
     }
 
     async fn read_lock(&self) -> Result<RwLockReadGuard<'_, Option<Box<dyn Cipher>>>> {
+        self.disable_check()?;
         let guard = self.cipher.read().await;
         if guard.is_none() {
             return Err(Error::Backend(std::io::Error::other(
@@ -337,6 +338,7 @@ impl<S: Keystore> Keychain<S> {
     }
 
     async fn write_lock(&self) -> Result<CipherGuard> {
+        self.disable_check()?;
         let guard = self.cipher.clone().write_owned().await;
         if guard.is_none() {
             return Err(Error::Backend(std::io::Error::other(
@@ -394,6 +396,7 @@ impl<S: Keystore> Keychain<S> {
 
     /// Generate a fresh keypair of `key_type`, store it under `label`.
     pub async fn generate(&self, label: &str, key_type: KeyType) -> Result<Keypair> {
+        self.disable_check()?;
         let keypair = generate_keypair(key_type)?;
         self.insert(label, &keypair).await?;
         Ok(keypair)
@@ -435,7 +438,6 @@ impl<S: Keystore> Keychain<S> {
         version: u32,
         guard: CipherGuard,
     ) -> Result<()> {
-        self.disable_check()?;
         validate_label(label)?;
         let created_at = SystemTime::now();
         let metadata = KeyMetadata {
@@ -530,7 +532,6 @@ impl<S: Keystore> Keychain<S> {
     /// regenerated.
     pub async fn get_or_create(&self, label: &str) -> Result<Keypair> {
         let guard = self.write_lock().await?;
-        self.disable_check()?;
         validate_label(label)?;
         match self.backend.get(label).await? {
             Some(entry) => {
@@ -564,6 +565,7 @@ impl<S: Keystore> Keychain<S> {
 
     /// Fetch authenticated metadata for `label`.
     pub async fn metadata(&self, label: &str) -> Result<Option<KeyMetadata>> {
+        self.disable_check()?;
         validate_label(label)?;
         Ok(self
             .authenticated_entry(label)
@@ -654,7 +656,6 @@ impl<S: Keystore> Keychain<S> {
     /// uses the new cipher (the old cipher can no longer read the store).
     pub async fn migrate_cipher(&self, new_cipher: impl Cipher) -> Result<Keychain<S>> {
         let mut guard = self.write_lock().await?;
-        self.disable_check()?;
         let originals = self.load_entries().await?;
         let mut entries = Vec::with_capacity(originals.len());
         let cipher = guard.as_ref().expect("cipher was checked when locking");
@@ -1003,5 +1004,66 @@ mod tests {
             recovered.public().to_peer_id(),
             keypair.public().to_peer_id()
         );
+    }
+
+    #[cfg(feature = "ed25519")]
+    #[tokio::test]
+    async fn disabled_keychain_rejects_all_operations() {
+        let keychain = Keychain::<MemoryKeystore>::disabled();
+        let keypair = Keypair::generate_ed25519();
+
+        assert!(keychain.is_disabled());
+        assert!(matches!(
+            keychain.insert("id", &keypair).await,
+            Err(Error::Disabled)
+        ));
+        assert!(matches!(
+            keychain
+                .insert_with_expiry("id", &keypair, Expiry::Never)
+                .await,
+            Err(Error::Disabled)
+        ));
+        assert!(matches!(
+            keychain.generate("id", KeyType::Ed25519).await,
+            Err(Error::Disabled)
+        ));
+        assert!(matches!(
+            keychain.generate("id", KeyType::Rsa).await,
+            Err(Error::Disabled)
+        ));
+        assert!(matches!(
+            keychain.rotate("id", &keypair, Expiry::Never).await,
+            Err(Error::Disabled)
+        ));
+        assert!(matches!(keychain.get("id").await, Err(Error::Disabled)));
+        assert!(matches!(
+            keychain.public_key("id").await,
+            Err(Error::Disabled)
+        ));
+        assert!(matches!(keychain.peer_id("id").await, Err(Error::Disabled)));
+        assert!(matches!(
+            keychain.get_or_create("id").await,
+            Err(Error::Disabled)
+        ));
+        assert!(matches!(keychain.list().await, Err(Error::Disabled)));
+        assert!(matches!(
+            keychain.metadata("id").await,
+            Err(Error::Disabled)
+        ));
+        assert!(matches!(
+            keychain.metadata("").await,
+            Err(Error::Disabled)
+        ));
+        assert!(matches!(keychain.remove("id").await, Err(Error::Disabled)));
+        assert!(matches!(
+            keychain.purge_expired().await,
+            Err(Error::Disabled)
+        ));
+        assert!(matches!(
+            keychain
+                .migrate_cipher(XChaCha20Poly1305Cipher::new(generate_key()))
+                .await,
+            Err(Error::Disabled)
+        ));
     }
 }
