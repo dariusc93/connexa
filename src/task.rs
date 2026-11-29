@@ -33,6 +33,8 @@ mod swarm;
 mod upnp;
 
 use crate::behaviour::BehaviourEvent;
+#[cfg(all(feature = "identify", feature = "kad"))]
+use crate::builder::IdentifyKadAddressFilter;
 use crate::builder::ListenerBufferConfig;
 use crate::error::{ConnexaResult, Error, Protocol};
 use crate::keystore::{Keychain, store::memory::MemoryKeystore};
@@ -180,6 +182,8 @@ where
     pub cleanup_timer: Delay,
     pub cleanup_interval: Duration,
     pub listener_buffers: ListenerBufferConfig,
+    #[cfg(all(feature = "identify", feature = "kad"))]
+    pub identify_kad_address_filter: IdentifyKadAddressFilter,
 }
 
 impl<X, C: NetworkBehaviour, S, T, K> ConnexaTask<X, C, S, T, K>
@@ -246,6 +250,8 @@ where
             cleanup_timer: Delay::new(duration),
             cleanup_interval: duration,
             listener_buffers: ListenerBufferConfig::default(),
+            #[cfg(all(feature = "identify", feature = "kad"))]
+            identify_kad_address_filter: IdentifyKadAddressFilter::default(),
             pending_connection: IndexMap::new(),
             pending_disconnection_by_peer_id: IndexMap::new(),
             pending_disconnection_by_connection_id: IndexMap::new(),
@@ -270,6 +276,11 @@ where
 
     pub fn set_listener_buffers(&mut self, buffers: ListenerBufferConfig) {
         self.listener_buffers = buffers;
+    }
+
+    #[cfg(all(feature = "identify", feature = "kad"))]
+    pub fn set_identify_kad_address_filter(&mut self, filter: IdentifyKadAddressFilter) {
+        self.identify_kad_address_filter = filter;
     }
 
     pub fn set_command_receiver(&mut self, command_receiver: mpsc::Receiver<Command<T>>) {

@@ -149,3 +149,133 @@ async fn store_addresses_discovered_by_identify() {
     })
     .await;
 }
+
+#[cfg(feature = "kad")]
+#[cfg_attr(not(target_arch = "wasm32"), tokio::test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+async fn filter_identify_addresses_added_to_kademlia() {
+    use connexa::builder::IdentifyKadAddressFilter;
+    use connexa::prelude::dht::Mode;
+    use connexa::prelude::{DefaultConnexaBuilder, Multiaddr, PeerId};
+    use futures::channel::oneshot;
+
+    struct GetKadAddrs(PeerId, oneshot::Sender<Vec<Multiaddr>>);
+
+    async fn spawn_kad_node(
+        filter: Option<IdentifyKadAddressFilter>,
+    ) -> (
+        connexa::handle::Connexa<GetKadAddrs>,
+        mpsc::UnboundedReceiver<PeerId>,
+    ) {
+        let (tx, rx) = mpsc::unbounded();
+        let mut builder = DefaultConnexaBuilder::new_identity()
+            .enable_memory_transport()
+            .with_identify()
+            .with_kademlia();
+        if let Some(filter) = filter {
+            builder = builder.set_identify_kad_address_filter(filter);
+        }
+        let node = builder
+            .set_swarm_event_callback(move |_, _, event, _| {
+                if let SwarmEvent::Behaviour(BehaviourEvent::Identify(
+                    IdentifyEvent::Received { peer_id, .. },
+                )) = event
+                {
+                    let _ = tx.unbounded_send(*peer_id);
+                }
+            })
+            .set_custom_task_callback(|swarm, _, _, GetKadAddrs(target, resp)| {
+                let addrs = swarm
+                    .behaviour_mut()
+                    .kademlia
+                    .as_mut()
+                    .and_then(|kad| kad.kbucket(target))
+                    .and_then(|bucket| {
+                        bucket
+                            .iter()
+                            .find(|entry| *entry.node.key.preimage() == target)
+                            .map(|entry| entry.node.value.iter().cloned().collect())
+                    })
+                    .unwrap_or_default();
+                let _ = resp.send(addrs);
+            })
+            .build()
+            .await
+            .unwrap();
+        (node, rx)
+    }
+
+    async fn kad_addrs(node: &connexa::handle::Connexa<GetKadAddrs>, peer_id: PeerId) -> Vec<Multiaddr> {
+        let (tx, rx) = oneshot::channel();
+        node.send_custom_event(GetKadAddrs(peer_id, tx))
+            .await
+            .unwrap();
+        rx.await.unwrap()
+    }
+
+    common::timeout(async {
+        let (peer, peer_id, allowed_addr) = common::spawn_connexa_with_config(|builder| {
+            builder.with_identify().with_kademlia()
+        })
+        .await;
+        peer.dht().set_mode(Some(Mode::Server)).await.unwrap();
+
+        let second_listener = peer.swarm().listen_on("/memory/0").await.unwrap();
+        let blocked_addr = peer
+            .swarm()
+            .get_listening_addresses(second_listener)
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+
+        let blocked_addr_p2p = blocked_addr.clone().with_p2p(peer_id).unwrap();
+
+        // Default (All) adds every listen address advertised by Identify
+        let (node_all, mut all_events) = spawn_kad_node(None).await;
+        node_all.swarm().dial(allowed_addr.clone()).await.unwrap();
+        common::next_matching(&mut all_events, |id| *id == peer_id).await;
+        let all_addrs = kad_addrs(&node_all, peer_id).await;
+        assert!(all_addrs.contains(&allowed_addr));
+        assert!(all_addrs.contains(&blocked_addr_p2p));
+
+        // Filter::None skips adding advertised Identify listen addresses to Kademlia
+        let (node_none, mut none_events) =
+            spawn_kad_node(Some(IdentifyKadAddressFilter::None)).await;
+        node_none.swarm().dial(allowed_addr.clone()).await.unwrap();
+        common::next_matching(&mut none_events, |id| *id == peer_id).await;
+        let none_addrs = kad_addrs(&node_none, peer_id).await;
+        assert!(!none_addrs.contains(&blocked_addr_p2p));
+
+        // Custom filter adds only addresses accepted by the predicate
+        let third_listener = peer.swarm().listen_on("/memory/0").await.unwrap();
+        let extra_allowed_addr = peer
+            .swarm()
+            .get_listening_addresses(third_listener)
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        let extra_allowed_addr_p2p = extra_allowed_addr.clone().with_p2p(peer_id).unwrap();
+
+        let blocked_clone = blocked_addr.clone();
+        let (node_custom, mut custom_events) =
+            spawn_kad_node(Some(IdentifyKadAddressFilter::custom(move |_, addr| {
+                addr != &blocked_clone
+            })))
+            .await;
+        node_custom
+            .swarm()
+            .dial(allowed_addr.clone())
+            .await
+            .unwrap();
+        common::next_matching(&mut custom_events, |id| *id == peer_id).await;
+        let custom_addrs = kad_addrs(&node_custom, peer_id).await;
+        assert!(custom_addrs.contains(&allowed_addr));
+        assert!(custom_addrs.contains(&extra_allowed_addr_p2p));
+        assert!(!custom_addrs.contains(&blocked_addr_p2p));
+    })
+    .await;
+}

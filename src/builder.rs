@@ -14,6 +14,10 @@ use crate::builder::transport::{
 use crate::error::{ConnexaResult, Error};
 use crate::handle::Connexa;
 use crate::keystore::{Keychain, Keystore, store::memory::MemoryKeystore};
+#[cfg(all(feature = "identify", feature = "kad"))]
+use crate::multiaddr_ext::MultiaddrExt;
+#[cfg(all(feature = "identify", feature = "kad"))]
+use crate::prelude::Multiaddr;
 use crate::prelude::PeerId;
 use crate::task::ConnexaTask;
 use crate::{
@@ -118,6 +122,45 @@ impl ListenerBufferConfig {
     }
 }
 
+/// Predicate type used by [`IdentifyKadAddressFilter::Custom`].
+#[cfg(all(feature = "identify", feature = "kad"))]
+pub type IdentifyKadAddressFilterFn = Box<dyn Fn(&PeerId, &Multiaddr) -> bool + Send + Sync>;
+
+/// Controls which addresses received from Identify are automatically added to Kademlia.
+#[cfg(all(feature = "identify", feature = "kad"))]
+#[derive(Default)]
+pub enum IdentifyKadAddressFilter {
+    /// Add all listen addresses reported by Identify.
+    #[default]
+    All,
+    /// Only add public addresses (excluding loopback, private, and unspecified addresses).
+    PublicOnly,
+    /// Do not automatically add addresses from Identify to Kademlia.
+    None,
+    /// Only add addresses accepted by a custom predicate.
+    Custom(IdentifyKadAddressFilterFn),
+}
+
+#[cfg(all(feature = "identify", feature = "kad"))]
+impl IdentifyKadAddressFilter {
+    /// Creates a custom address filter predicate.
+    pub fn custom<F>(f: F) -> Self
+    where
+        F: Fn(&PeerId, &Multiaddr) -> bool + Send + Sync + 'static,
+    {
+        Self::Custom(Box::new(f))
+    }
+
+    pub(crate) fn allows(&self, peer_id: &PeerId, addr: &Multiaddr) -> bool {
+        match self {
+            Self::All => true,
+            Self::PublicOnly => addr.is_public(),
+            Self::None => false,
+            Self::Custom(f) => f(peer_id, addr),
+        }
+    }
+}
+
 #[allow(clippy::large_enum_variant)]
 enum Identity {
     Explicit(Keypair),
@@ -150,6 +193,8 @@ pub struct ConnexaBuilder<
     custom_behaviour: Option<CustomBehaviourFn<B>>,
     file_descriptor_limits: Option<FileDescLimit>,
     listener_buffers: ListenerBufferConfig,
+    #[cfg(all(feature = "identify", feature = "kad"))]
+    identify_kad_address_filter: IdentifyKadAddressFilter,
     custom_task_callback: Option<TTaskCallback<B, Ctx, Cmd, S, K>>,
     custom_event_callback: Option<TEventCallback<B, Ctx, S, K>>,
     swarm_event_callback: Option<TSwarmEventCallback<B, Ctx, S, K>>,
@@ -419,6 +464,8 @@ where
             context: Ctx::default(),
             file_descriptor_limits: None,
             listener_buffers: ListenerBufferConfig::default(),
+            #[cfg(all(feature = "identify", feature = "kad"))]
+            identify_kad_address_filter: IdentifyKadAddressFilter::default(),
             custom_task_callback: None,
             custom_event_callback: None,
             swarm_event_callback: None,
@@ -475,6 +522,13 @@ where
         self
     }
 
+    /// Configure which addresses received via Identify are automatically added to Kademlia.
+    #[cfg(all(feature = "identify", feature = "kad"))]
+    pub fn set_identify_kad_address_filter(mut self, filter: IdentifyKadAddressFilter) -> Self {
+        self.identify_kad_address_filter = filter;
+        self
+    }
+
     /// Set a callback for custom task events.
     pub fn set_custom_task_callback<NewCmd, F>(self, f: F) -> ConnexaBuilder<B, Ctx, NewCmd, S, K>
     where
@@ -490,6 +544,8 @@ where
             custom_behaviour: self.custom_behaviour,
             file_descriptor_limits: self.file_descriptor_limits,
             listener_buffers: self.listener_buffers,
+            #[cfg(all(feature = "identify", feature = "kad"))]
+            identify_kad_address_filter: self.identify_kad_address_filter,
             custom_task_callback: Some(Box::new(f)),
             custom_event_callback: self.custom_event_callback,
             swarm_event_callback: self.swarm_event_callback,
@@ -586,6 +642,8 @@ where
             custom_behaviour: self.custom_behaviour,
             file_descriptor_limits: self.file_descriptor_limits,
             listener_buffers: self.listener_buffers,
+            #[cfg(all(feature = "identify", feature = "kad"))]
+            identify_kad_address_filter: self.identify_kad_address_filter,
             custom_task_callback: preserve_callback(
                 self.custom_task_callback,
                 "custom_task_callback",
@@ -632,6 +690,8 @@ where
             custom_behaviour: self.custom_behaviour,
             file_descriptor_limits: self.file_descriptor_limits,
             listener_buffers: self.listener_buffers,
+            #[cfg(all(feature = "identify", feature = "kad"))]
+            identify_kad_address_filter: self.identify_kad_address_filter,
             custom_task_callback: preserve_callback(
                 self.custom_task_callback,
                 "custom_task_callback",
@@ -709,6 +769,8 @@ where
             custom_behaviour: self.custom_behaviour,
             file_descriptor_limits: self.file_descriptor_limits,
             listener_buffers: self.listener_buffers,
+            #[cfg(all(feature = "identify", feature = "kad"))]
+            identify_kad_address_filter: self.identify_kad_address_filter,
             custom_task_callback: preserve_callback(
                 self.custom_task_callback,
                 "custom_task_callback",
@@ -1016,6 +1078,8 @@ where
             custom_behaviour: Some(Box::new(move |keypair| f(keypair).map_err(Error::from))),
             file_descriptor_limits: self.file_descriptor_limits,
             listener_buffers: self.listener_buffers,
+            #[cfg(all(feature = "identify", feature = "kad"))]
+            identify_kad_address_filter: self.identify_kad_address_filter,
             custom_task_callback: preserve_callback(
                 self.custom_task_callback,
                 "custom_task_callback",
@@ -1257,6 +1321,8 @@ where
             custom_behaviour,
             file_descriptor_limits,
             listener_buffers,
+            #[cfg(all(feature = "identify", feature = "kad"))]
+            identify_kad_address_filter,
             custom_task_callback,
             custom_event_callback,
             swarm_event_callback,
@@ -1363,6 +1429,8 @@ where
 
         let mut connexa_task = ConnexaTask::with_context(swarm, keychain.clone(), context);
         connexa_task.set_listener_buffers(listener_buffers);
+        #[cfg(all(feature = "identify", feature = "kad"))]
+        connexa_task.set_identify_kad_address_filter(identify_kad_address_filter);
 
         if let Some(preload_callback) = preload_callback {
             let swarm = connexa_task.swarm.as_mut().expect("valid swarm");
@@ -1489,5 +1557,39 @@ impl<T: IntoKeypair> IntoKeypair for Option<T> {
             Some(source) => source.into_keypair(),
             None => Ok(Keypair::generate_ed25519()),
         }
+    }
+}
+
+#[cfg(all(test, feature = "identify", feature = "kad"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identify_kad_address_filter_modes() {
+        let peer = PeerId::random();
+        let public: Multiaddr = "/ip4/8.8.8.8/tcp/4001".parse().unwrap();
+        let loopback: Multiaddr = "/ip4/127.0.0.1/tcp/4001".parse().unwrap();
+        let private: Multiaddr = "/ip4/192.168.1.10/tcp/4001".parse().unwrap();
+        let unspecified: Multiaddr = "/ip4/0.0.0.0/tcp/4001".parse().unwrap();
+
+        let all = IdentifyKadAddressFilter::All;
+        assert!(all.allows(&peer, &public));
+        assert!(all.allows(&peer, &loopback));
+        assert!(all.allows(&peer, &private));
+        assert!(all.allows(&peer, &unspecified));
+
+        let public_only = IdentifyKadAddressFilter::PublicOnly;
+        assert!(public_only.allows(&peer, &public));
+        assert!(!public_only.allows(&peer, &loopback));
+        assert!(!public_only.allows(&peer, &private));
+        assert!(!public_only.allows(&peer, &unspecified));
+
+        let none = IdentifyKadAddressFilter::None;
+        assert!(!none.allows(&peer, &public));
+        assert!(!none.allows(&peer, &loopback));
+
+        let custom = IdentifyKadAddressFilter::custom(|_, addr| addr.is_loopback());
+        assert!(!custom.allows(&peer, &public));
+        assert!(custom.allows(&peer, &loopback));
     }
 }

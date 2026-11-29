@@ -1,4 +1,6 @@
 use crate::behaviour::peer_store::store::Store;
+#[cfg(feature = "kad")]
+use crate::builder::IdentifyKadAddressFilter;
 use crate::task::ConnexaTask;
 use libp2p::identify::Event as IdentifyEvent;
 use libp2p::swarm::NetworkBehaviour;
@@ -29,18 +31,22 @@ where
                     ..
                 } = info;
 
-                // TODO: Debate on if we should leave this in place or rely on the user to add the addresses manually
-                //       or as needed using the callback to check this event.
                 #[cfg(feature = "kad")]
-                if let Some(kad) = swarm.behaviour_mut().kademlia.as_mut() {
+                if !matches!(
+                    self.identify_kad_address_filter,
+                    IdentifyKadAddressFilter::None
+                ) && let Some(kad) = swarm.behaviour_mut().kademlia.as_mut()
+                {
                     let supports_kademlia = kad
                         .protocol_names()
                         .iter()
                         .any(|protocol| protocols.contains(protocol));
 
                     if supports_kademlia {
-                        for addr in listen_addrs {
-                            kad.add_address(&peer_id, addr.clone());
+                        for addr in &listen_addrs {
+                            if self.identify_kad_address_filter.allows(&peer_id, addr) {
+                                kad.add_address(&peer_id, addr.clone());
+                            }
                         }
                     }
                 }
