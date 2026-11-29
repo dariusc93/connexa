@@ -22,6 +22,9 @@ pub enum Error<C = Infallible> {
     #[error("{protocol} is not enabled")]
     Disabled { protocol: Protocol },
 
+    #[error("{protocol} is an invalid protocol")]
+    InvalidProtocol { protocol: String },
+
     #[error("not found: {0}")]
     NotFound(Cow<'static, str>),
 
@@ -127,6 +130,12 @@ impl Display for Protocol {
     }
 }
 
+impl<C> From<Infallible> for Error<C> {
+    fn from(never: Infallible) -> Self {
+        match never {}
+    }
+}
+
 impl<C> From<Error<C>> for std::io::Error
 where
     C: std::error::Error + Send + Sync + 'static,
@@ -142,7 +151,9 @@ where
                     Error::AlreadyExists(_) => ErrorKind::AlreadyExists,
                     Error::NotConnected(_) => ErrorKind::NotConnected,
                     Error::Timeout => ErrorKind::TimedOut,
-                    Error::InvalidConfig(_) => ErrorKind::InvalidInput,
+                    Error::InvalidConfig(_) | Error::InvalidProtocol { .. } => {
+                        ErrorKind::InvalidInput
+                    }
                     Error::ChannelClosed => ErrorKind::BrokenPipe,
                     #[cfg(feature = "kad")]
                     Error::Dht(_) | Error::Routing(_) => ErrorKind::Other,

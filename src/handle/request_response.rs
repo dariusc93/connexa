@@ -32,11 +32,14 @@ where
     /// Listen for incoming requests on a specified protocol
     pub async fn listen_for_requests(
         &self,
-        protocol: impl Into<OptionalStreamProtocol>,
+        protocol: impl TryInto<OptionalStreamProtocol, Error: Into<Error>>,
     ) -> ConnexaResult<BoxStream<'static, (PeerId, InboundRequestId, Bytes)>> {
-        let protocol = protocol.into().into_inner();
+        let protocol = protocol.try_into().map_err(Into::into)?.into_inner();
         self.connexa
-            .send_result_request(|resp| RequestResponseCommand::ListenForRequests { protocol, resp })
+            .send_result_request(|resp| RequestResponseCommand::ListenForRequests {
+                protocol,
+                resp,
+            })
             .await
             .map(StreamExt::boxed)
     }
@@ -120,6 +123,7 @@ where
     }
 }
 
+#[derive(Clone, Default)]
 pub struct OptionalStreamProtocol(pub(crate) Option<StreamProtocol>);
 
 impl OptionalStreamProtocol {
@@ -146,76 +150,89 @@ impl From<Option<StreamProtocol>> for OptionalStreamProtocol {
     }
 }
 
-impl From<String> for OptionalStreamProtocol {
-    fn from(protocol: String) -> Self {
-        let protocol = StreamProtocol::try_from_owned(protocol).ok();
-        Self(protocol)
+impl TryFrom<String> for OptionalStreamProtocol {
+    type Error = Error;
+
+    fn try_from(protocol: String) -> Result<Self, Self::Error> {
+        if !protocol.starts_with('/') {
+            return Err(Error::InvalidProtocol { protocol });
+        }
+        let protocol =
+            StreamProtocol::try_from_owned(protocol).expect("leading slash was validated above");
+        Ok(Self(Some(protocol)))
     }
 }
 
-impl From<&String> for OptionalStreamProtocol {
-    fn from(protocol: &String) -> Self {
-        let protocol = StreamProtocol::try_from_owned(protocol.to_string()).ok();
-        Self(protocol)
+impl TryFrom<&String> for OptionalStreamProtocol {
+    type Error = Error;
+
+    fn try_from(protocol: &String) -> Result<Self, Self::Error> {
+        Self::try_from(protocol.to_owned())
     }
 }
 
-impl From<&'static str> for OptionalStreamProtocol {
-    fn from(protocol: &'static str) -> Self {
-        let protocol = StreamProtocol::new(protocol);
-        Self(Some(protocol))
+impl TryFrom<&'static str> for OptionalStreamProtocol {
+    type Error = Error;
+
+    fn try_from(protocol: &'static str) -> Result<Self, Self::Error> {
+        if !protocol.starts_with('/') {
+            return Err(Error::InvalidProtocol {
+                protocol: protocol.to_owned(),
+            });
+        }
+        Ok(Self(Some(StreamProtocol::new(protocol))))
     }
 }
 
 // TODO: Move into a macro
 pub trait IntoRequest {
-    fn into_request(self) -> IoResult<(OptionalStreamProtocol, Bytes)>;
+    fn into_request(self) -> ConnexaResult<(OptionalStreamProtocol, Bytes)>;
 }
 
 impl IntoRequest for Bytes {
-    fn into_request(self) -> IoResult<(OptionalStreamProtocol, Bytes)> {
-        Ok((None.into(), self))
+    fn into_request(self) -> ConnexaResult<(OptionalStreamProtocol, Bytes)> {
+        Ok((OptionalStreamProtocol::default(), self))
     }
 }
 
 impl<const N: usize> IntoRequest for [u8; N] {
-    fn into_request(self) -> IoResult<(OptionalStreamProtocol, Bytes)> {
+    fn into_request(self) -> ConnexaResult<(OptionalStreamProtocol, Bytes)> {
         IntoRequest::into_request(Bytes::copy_from_slice(&self))
     }
 }
 
 impl<const N: usize> IntoRequest for &[u8; N] {
-    fn into_request(self) -> IoResult<(OptionalStreamProtocol, Bytes)> {
+    fn into_request(self) -> ConnexaResult<(OptionalStreamProtocol, Bytes)> {
         IntoRequest::into_request(Bytes::copy_from_slice(self))
     }
 }
 
 impl IntoRequest for Vec<u8> {
-    fn into_request(self) -> IoResult<(OptionalStreamProtocol, Bytes)> {
+    fn into_request(self) -> ConnexaResult<(OptionalStreamProtocol, Bytes)> {
         IntoRequest::into_request(Bytes::from(self))
     }
 }
 
 impl IntoRequest for &[u8] {
-    fn into_request(self) -> IoResult<(OptionalStreamProtocol, Bytes)> {
+    fn into_request(self) -> ConnexaResult<(OptionalStreamProtocol, Bytes)> {
         IntoRequest::into_request(Bytes::copy_from_slice(self))
     }
 }
 
 impl IntoRequest for String {
-    fn into_request(self) -> IoResult<(OptionalStreamProtocol, Bytes)> {
+    fn into_request(self) -> ConnexaResult<(OptionalStreamProtocol, Bytes)> {
         IntoRequest::into_request(Bytes::from(self.into_bytes()))
     }
 }
 
 impl IntoRequest for &String {
-    fn into_request(self) -> IoResult<(OptionalStreamProtocol, Bytes)> {
+    fn into_request(self) -> ConnexaResult<(OptionalStreamProtocol, Bytes)> {
         IntoRequest::into_request(self.as_bytes())
     }
 }
 
 impl IntoRequest for &str {
-    fn into_request(self) -> IoResult<(OptionalStreamProtocol, Bytes)> {
+    fn into_request(self) -> ConnexaResult<(OptionalStreamProtocol, Bytes)> {
         IntoRequest::into_request(self.to_string())
     }
 }
@@ -224,66 +241,153 @@ impl<F> IntoRequest for F
 where
     F: FnOnce() -> IoResult<Bytes>,
 {
-    fn into_request(self) -> IoResult<(OptionalStreamProtocol, Bytes)> {
-        IntoRequest::into_request((None, self))
+    fn into_request(self) -> ConnexaResult<(OptionalStreamProtocol, Bytes)> {
+        IntoRequest::into_request((OptionalStreamProtocol::default(), self))
     }
 }
 
-impl<P: Into<OptionalStreamProtocol>> IntoRequest for (P, Bytes) {
-    fn into_request(self) -> IoResult<(OptionalStreamProtocol, Bytes)> {
+impl<P> IntoRequest for (P, Bytes)
+where
+    P: TryInto<OptionalStreamProtocol, Error: Into<Error>>,
+{
+    fn into_request(self) -> ConnexaResult<(OptionalStreamProtocol, Bytes)> {
         let (protocol, request) = self;
-        Ok((protocol.into(), request))
+        Ok((protocol.try_into().map_err(Into::into)?, request))
     }
 }
 
-impl<const N: usize, P: Into<OptionalStreamProtocol>> IntoRequest for (P, [u8; N]) {
-    fn into_request(self) -> IoResult<(OptionalStreamProtocol, Bytes)> {
-        IntoRequest::into_request((self.0.into(), &self.1))
+impl<const N: usize, P> IntoRequest for (P, [u8; N])
+where
+    P: TryInto<OptionalStreamProtocol, Error: Into<Error>>,
+{
+    fn into_request(self) -> ConnexaResult<(OptionalStreamProtocol, Bytes)> {
+        IntoRequest::into_request((self.0, &self.1))
     }
 }
 
-impl<const N: usize, P: Into<OptionalStreamProtocol>> IntoRequest for (P, &[u8; N]) {
-    fn into_request(self) -> IoResult<(OptionalStreamProtocol, Bytes)> {
-        IntoRequest::into_request((self.0.into(), Bytes::copy_from_slice(self.1)))
-    }
-}
-
-impl<P: Into<OptionalStreamProtocol>> IntoRequest for (P, Vec<u8>) {
-    fn into_request(self) -> IoResult<(OptionalStreamProtocol, Bytes)> {
-        IntoRequest::into_request((self.0, Bytes::from(self.1)))
-    }
-}
-
-impl<P: Into<OptionalStreamProtocol>> IntoRequest for (P, &[u8]) {
-    fn into_request(self) -> IoResult<(OptionalStreamProtocol, Bytes)> {
+impl<const N: usize, P> IntoRequest for (P, &[u8; N])
+where
+    P: TryInto<OptionalStreamProtocol, Error: Into<Error>>,
+{
+    fn into_request(self) -> ConnexaResult<(OptionalStreamProtocol, Bytes)> {
         IntoRequest::into_request((self.0, Bytes::copy_from_slice(self.1)))
     }
 }
 
-impl<P: Into<OptionalStreamProtocol>> IntoRequest for (P, String) {
-    fn into_request(self) -> IoResult<(OptionalStreamProtocol, Bytes)> {
+impl<P> IntoRequest for (P, Vec<u8>)
+where
+    P: TryInto<OptionalStreamProtocol, Error: Into<Error>>,
+{
+    fn into_request(self) -> ConnexaResult<(OptionalStreamProtocol, Bytes)> {
+        IntoRequest::into_request((self.0, Bytes::from(self.1)))
+    }
+}
+
+impl<P> IntoRequest for (P, &[u8])
+where
+    P: TryInto<OptionalStreamProtocol, Error: Into<Error>>,
+{
+    fn into_request(self) -> ConnexaResult<(OptionalStreamProtocol, Bytes)> {
+        IntoRequest::into_request((self.0, Bytes::copy_from_slice(self.1)))
+    }
+}
+
+impl<P> IntoRequest for (P, String)
+where
+    P: TryInto<OptionalStreamProtocol, Error: Into<Error>>,
+{
+    fn into_request(self) -> ConnexaResult<(OptionalStreamProtocol, Bytes)> {
         IntoRequest::into_request((self.0, self.1.into_bytes()))
     }
 }
 
-impl<P: Into<OptionalStreamProtocol>> IntoRequest for (P, &String) {
-    fn into_request(self) -> IoResult<(OptionalStreamProtocol, Bytes)> {
+impl<P> IntoRequest for (P, &String)
+where
+    P: TryInto<OptionalStreamProtocol, Error: Into<Error>>,
+{
+    fn into_request(self) -> ConnexaResult<(OptionalStreamProtocol, Bytes)> {
         IntoRequest::into_request((self.0, self.1.as_bytes()))
     }
 }
 
-impl<P: Into<OptionalStreamProtocol>> IntoRequest for (P, &'static str) {
-    fn into_request(self) -> IoResult<(OptionalStreamProtocol, Bytes)> {
+impl<P> IntoRequest for (P, &str)
+where
+    P: TryInto<OptionalStreamProtocol, Error: Into<Error>>,
+{
+    fn into_request(self) -> ConnexaResult<(OptionalStreamProtocol, Bytes)> {
         IntoRequest::into_request((self.0, self.1.to_string()))
     }
 }
 
-impl<P: Into<OptionalStreamProtocol>, F> IntoRequest for (P, F)
+impl<P, F> IntoRequest for (P, F)
 where
+    P: TryInto<OptionalStreamProtocol, Error: Into<Error>>,
     F: FnOnce() -> IoResult<Bytes>,
 {
-    fn into_request(self) -> IoResult<(OptionalStreamProtocol, Bytes)> {
+    fn into_request(self) -> ConnexaResult<(OptionalStreamProtocol, Bytes)> {
         let (protocol, request) = self;
-        request().map(|request| (protocol.into(), request))
+        let protocol = protocol.try_into().map_err(Into::into)?;
+        let request = request()?;
+        Ok((protocol, request))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn optional_stream_protocol_accepts_valid_inputs() {
+        assert!(OptionalStreamProtocol::from(()).into_inner().is_none());
+        assert_eq!(
+            OptionalStreamProtocol::try_from("/proto/1")
+                .unwrap()
+                .into_inner()
+                .unwrap()
+                .as_ref(),
+            "/proto/1"
+        );
+        let owned = "/proto/2".to_string();
+        assert_eq!(
+            OptionalStreamProtocol::try_from(&owned)
+                .unwrap()
+                .into_inner()
+                .unwrap()
+                .as_ref(),
+            "/proto/2"
+        );
+        assert_eq!(
+            OptionalStreamProtocol::try_from(owned)
+                .unwrap()
+                .into_inner()
+                .unwrap()
+                .as_ref(),
+            "/proto/2"
+        );
+    }
+
+    #[test]
+    fn optional_stream_protocol_rejects_invalid_inputs() {
+        assert!(matches!(
+            OptionalStreamProtocol::try_from("proto/1"),
+            Err(Error::InvalidProtocol { protocol }) if protocol == "proto/1"
+        ));
+        assert!(matches!(
+            OptionalStreamProtocol::try_from("".to_string()),
+            Err(Error::InvalidProtocol { protocol }) if protocol.is_empty()
+        ));
+        let bad = "no-leading-slash".to_string();
+        assert!(matches!(
+            OptionalStreamProtocol::try_from(&bad),
+            Err(Error::InvalidProtocol { protocol }) if protocol == "no-leading-slash"
+        ));
+        assert!(matches!(
+            ("missing-slash", "ping").into_request(),
+            Err(Error::InvalidProtocol { protocol }) if protocol == "missing-slash"
+        ));
+        assert!(matches!(
+            (bad, b"ping").into_request(),
+            Err(Error::InvalidProtocol { protocol }) if protocol == "no-leading-slash"
+        ));
     }
 }
