@@ -194,14 +194,18 @@ impl Behaviour {
         id: InboundRequestId,
         response: impl Into<Bytes>,
     ) -> ConnexaResult<()> {
-        let pending_list = self
-            .pending_request
-            .get_mut(&peer_id)
-            .ok_or_else(|| Error::NotFound("pending request".into()))?;
+        let Entry::Occupied(mut entry) = self.pending_request.entry(peer_id) else {
+            return Err(Error::NotFound("pending request".into()));
+        };
 
-        let ch = pending_list
+        let ch = entry
+            .get_mut()
             .remove(&id)
             .ok_or_else(|| Error::NotFound("pending request".into()))?;
+
+        if entry.get().is_empty() {
+            entry.remove();
+        }
 
         let response = response.into();
 
@@ -254,37 +258,41 @@ impl Behaviour {
         request: Bytes,
         response_channel: ResponseChannel<Bytes>,
     ) {
+        if self.broadcast_request.len() > CHANNEL_LIMIT {
+            // Because the channels exceed a specific threshold, we will do cleanup with a timer instead.
+            if self.gc_timer.is_none() {
+                self.gc_timer.replace(Delay::new(TIMEOUT));
+            }
+        } else {
+            self.gc_timer.take();
+            self.broadcast_request.retain(|ch| !ch.is_closed());
+        }
+
         if self.broadcast_request.is_empty() {
-            // If the node is not listening to the requests, then we should drop the response so it would time out
+            // If the node is not listening to the requests, then we should drop the response channel so the remote fails promptly.
             tracing::warn!(%peer_id, request_id=%id, "no subscribers listening to request. dropping request");
             return;
         }
 
-        //
-        match self.broadcast_request.len() > CHANNEL_LIMIT {
-            true => {
-                // Because the channels exceed a specific threshold, we will begin do cleanup with a timer instead
-                if self.gc_timer.is_none() {
-                    self.gc_timer.replace(Delay::new(TIMEOUT));
+        let mut delivered = false;
+        for tx in self.broadcast_request.iter_mut() {
+            match tx.try_send((peer_id, id, request.clone())) {
+                Ok(()) => delivered = true,
+                Err(e) => {
+                    tracing::warn!(%peer_id, request_id=%id, error=%e, "unable to send request to subscriber");
                 }
             }
-            false => {
-                self.gc_timer.take();
-                self.broadcast_request.retain(|ch| !ch.is_closed());
-            }
+        }
+
+        if !delivered {
+            tracing::warn!(%peer_id, request_id=%id, "no subscriber accepted request. dropping request");
+            return;
         }
 
         self.pending_request
             .entry(peer_id)
             .or_default()
             .insert(id, response_channel);
-
-        for tx in self.broadcast_request.iter_mut() {
-            if let Err(e) = tx.try_send((peer_id, id, request.clone())) {
-                tracing::warn!(%peer_id, request_id=%id, error=%e, "unable to send request to subscriber");
-                continue;
-            }
-        }
     }
 
     fn process_response(&mut self, id: OutboundRequestId, peer_id: PeerId, response: Bytes) {
@@ -421,7 +429,7 @@ impl NetworkBehaviour for Behaviour {
     }
 
     fn poll(&mut self, cx: &mut Context) -> Poll<ToSwarm<Self::ToSwarm, THandlerInEvent<Self>>> {
-        if self.gc_timer.poll_unpin(cx).is_ready() {
+        while self.gc_timer.poll_unpin(cx).is_ready() {
             self.broadcast_request.retain(|ch| !ch.is_closed());
             if self.broadcast_request.len() > CHANNEL_LIMIT {
                 self.gc_timer.replace(Delay::new(TIMEOUT));
@@ -522,6 +530,7 @@ mod tests {
                     assert_eq!(request, "ping");
                     received_request = true;
                     node_b.behaviour_mut().send_response(peer_id_a, id, "pong").expect("channel still active");
+                    assert!(!node_b.behaviour().pending_request.contains_key(&peer_id_a));
                 }
                 response = &mut response_fut => {
                     let response = response.expect("valid response");
@@ -606,7 +615,108 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn dropped_subscriber_does_not_store_response_channel() {
+        let mut node_a = swarm_node().await;
+        let mut node_b = swarm_node().await;
+
+        let peer_id_b = *node_b.local_peer_id();
+        let addr_b = node_b.listeners().collect::<Vec<_>>()[0];
+        node_a.add_peer_address(peer_id_b, addr_b.clone());
+
+        // Subscribe and immediately drop the receiver so broadcast_request holds a closed sender.
+        let listener = node_b.behaviour_mut().subscribe();
+        drop(listener);
+
+        let mut response_fut = node_a.behaviour_mut().send_request(peer_id_b, "ping");
+
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                tokio::select! {
+                    _ = node_a.select_next_some() => {},
+                    _ = node_b.select_next_some() => {},
+                    res = &mut response_fut => break res,
+                }
+            }
+        })
+        .await
+        .expect("request should fail promptly when all subscribers are dropped");
+
+        assert!(result.is_err());
+        assert!(node_b.behaviour().pending_request.is_empty());
+        assert!(node_b.behaviour().broadcast_request.is_empty());
+    }
+
+    #[tokio::test]
+    async fn full_subscriber_channel_drops_undelivered_response_channel() {
+        let mut node_a = swarm_node().await;
+        let mut node_b = swarm_node_with_config(RequestResponseConfig::default().set_channel_buffer(0)).await;
+
+        let peer_id_a = *node_a.local_peer_id();
+        let peer_id_b = *node_b.local_peer_id();
+        let addr_b = node_b.listeners().collect::<Vec<_>>()[0];
+        node_a.add_peer_address(peer_id_b, addr_b.clone());
+
+        // With channel_buffer = 0, futures::channel::mpsc::channel(0) has 1 slot for the single sender.
+        let mut rx = node_b.behaviour_mut().subscribe();
+
+        let mut req1 = node_a.behaviour_mut().send_request(peer_id_b, "first");
+        let mut req2 = node_a.behaviour_mut().send_request(peer_id_b, "second");
+
+        // Drive swarms until one of the two requests fails because the subscriber buffer is full.
+        let (failed, remaining) = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                tokio::select! {
+                    _ = node_a.select_next_some() => {},
+                    _ = node_b.select_next_some() => {},
+                    res = &mut req1 => break (res, &mut req2),
+                    res = &mut req2 => break (res, &mut req1),
+                }
+            }
+        })
+        .await
+        .expect("overflow request should fail promptly");
+
+        assert!(failed.is_err());
+        assert_eq!(
+            node_b
+                .behaviour()
+                .pending_request
+                .get(&peer_id_a)
+                .map(HashMap::len),
+            Some(1)
+        );
+
+        // The single delivered request can still be answered cleanly.
+        let (sender, id, payload) = rx.next().await.expect("buffered request");
+        assert_eq!(sender, peer_id_a);
+        assert!(payload == "first" || payload == "second");
+        node_b
+            .behaviour_mut()
+            .send_response(sender, id, "pong")
+            .expect("buffered request still has response channel");
+        assert!(!node_b.behaviour().pending_request.contains_key(&peer_id_a));
+
+        let response = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                tokio::select! {
+                    _ = node_a.select_next_some() => {},
+                    _ = node_b.select_next_some() => {},
+                    res = &mut *remaining => break res,
+                }
+            }
+        })
+        .await
+        .expect("delivered request should receive response")
+        .expect("valid response");
+        assert_eq!(response, "pong");
+    }
+
     async fn swarm_node() -> Swarm<Behaviour> {
+        swarm_node_with_config(RequestResponseConfig::default()).await
+    }
+
+    async fn swarm_node_with_config(config: RequestResponseConfig) -> Swarm<Behaviour> {
         let mut swarm = SwarmBuilder::with_new_identity()
             .with_tokio()
             .with_other_transport(|k| {
@@ -622,7 +732,7 @@ mod tests {
                 Ok(transport)
             })
             .unwrap()
-            .with_behaviour(|_| Ok(Behaviour::new(Default::default())))
+            .with_behaviour(|_| Ok(Behaviour::new(config)))
             .unwrap()
             .build();
 
