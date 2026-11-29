@@ -100,7 +100,7 @@ where
 
                 let id = kad.get_providers(key);
 
-                let (tx, rx) = mpsc::channel(64);
+                let (tx, rx) = mpsc::channel(self.listener_buffers.dht);
 
                 self.pending_dht_get_provider_record.insert(id, tx);
 
@@ -117,7 +117,7 @@ where
                     return;
                 }
 
-                let (tx, rx) = mpsc::channel(64);
+                let (tx, rx) = mpsc::channel(self.listener_buffers.dht);
 
                 self.dht_event_sender.entry(key).or_default().push(tx);
 
@@ -132,7 +132,7 @@ where
                     return;
                 }
 
-                let (tx, rx) = mpsc::channel(64);
+                let (tx, rx) = mpsc::channel(self.listener_buffers.dht);
 
                 self.dht_event_global_sender.push(tx);
 
@@ -230,7 +230,7 @@ where
 
                 let id = kad.get_record(key);
 
-                let (tx, rx) = mpsc::channel(64);
+                let (tx, rx) = mpsc::channel(self.listener_buffers.dht);
 
                 self.pending_dht_get_record.insert(id, tx);
 
@@ -335,16 +335,28 @@ where
                             confirm: None,
                         },
                     };
+                    self.dht_event_global_sender.retain(|ch| !ch.is_closed());
                     for ch_sender in self.dht_event_global_sender.iter_mut() {
-                        let event = match record.is_some() {
+                        let (event, pending_rx) = match record.is_some() {
                             true => {
                                 let (tx, rx) = oneshot::channel();
-                                self.dht_provider_record_global_receiver.insert(rx);
-                                event.set_provider_confirmation(tx)
+                                (event.set_provider_confirmation(tx), Some(rx))
                             }
-                            false => event.clone(),
+                            false => (event.clone(), None),
                         };
-                        let _ = ch_sender.try_send(event);
+                        match ch_sender.try_send(event) {
+                            Ok(()) => {
+                                if let Some(rx) = pending_rx {
+                                    self.dht_provider_record_global_receiver.insert(rx);
+                                }
+                            }
+                            Err(e) if e.is_full() => {
+                                tracing::warn!(
+                                    "dropping dht add provider event because global listener channel is full"
+                                );
+                            }
+                            Err(_) => {}
+                        }
                     }
 
                     let Some(record) = record else {
@@ -359,11 +371,25 @@ where
                         return;
                     };
 
+                    sender.retain(|ch| !ch.is_closed());
                     for ch_sender in sender.iter_mut() {
                         let (tx, rx) = oneshot::channel();
-                        let _ = ch_sender.try_send(event.set_provider_confirmation(tx));
-                        let set = self.dht_provider_record_receiver.get_mut_or_default(&key);
-                        set.insert(rx);
+                        match ch_sender.try_send(event.set_provider_confirmation(tx)) {
+                            Ok(()) => {
+                                let set = self.dht_provider_record_receiver.get_mut_or_default(&key);
+                                set.insert(rx);
+                            }
+                            Err(e) if e.is_full() => {
+                                tracing::warn!(
+                                    ?key,
+                                    "dropping dht add provider event because listener channel is full"
+                                );
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    if sender.is_empty() {
+                        self.dht_event_sender.shift_remove(&key);
                     }
                 }
                 InboundRequest::GetRecord {
@@ -390,16 +416,28 @@ where
                             confirm: None,
                         },
                     };
+                    self.dht_event_global_sender.retain(|ch| !ch.is_closed());
                     for ch_sender in self.dht_event_global_sender.iter_mut() {
-                        let event = match record.is_some() {
+                        let (event, pending_rx) = match record.is_some() {
                             true => {
                                 let (tx, rx) = oneshot::channel();
-                                self.dht_put_record_global_receiver.insert(rx);
-                                event.set_record_confirmation(tx)
+                                (event.set_record_confirmation(tx), Some(rx))
                             }
-                            false => event.clone(),
+                            false => (event.clone(), None),
                         };
-                        let _ = ch_sender.try_send(event);
+                        match ch_sender.try_send(event) {
+                            Ok(()) => {
+                                if let Some(rx) = pending_rx {
+                                    self.dht_put_record_global_receiver.insert(rx);
+                                }
+                            }
+                            Err(e) if e.is_full() => {
+                                tracing::warn!(
+                                    "dropping dht put record event because global listener channel is full"
+                                );
+                            }
+                            Err(_) => {}
+                        }
                     }
 
                     let Some(record) = record else {
@@ -411,13 +449,25 @@ where
                         return;
                     };
 
+                    sender.retain(|ch| !ch.is_closed());
                     for ch_sender in sender.iter_mut() {
                         let (tx, rx) = oneshot::channel();
-                        let _ = ch_sender.try_send(event.set_record_confirmation(tx));
-
-                        let set = self.dht_put_record_receiver.get_mut_or_default(&key);
-
-                        set.insert(rx);
+                        match ch_sender.try_send(event.set_record_confirmation(tx)) {
+                            Ok(()) => {
+                                let set = self.dht_put_record_receiver.get_mut_or_default(&key);
+                                set.insert(rx);
+                            }
+                            Err(e) if e.is_full() => {
+                                tracing::warn!(
+                                    ?key,
+                                    "dropping dht put record event because listener channel is full"
+                                );
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    if sender.is_empty() {
+                        self.dht_event_sender.shift_remove(&key);
                     }
                 }
             },
@@ -469,8 +519,15 @@ where
                 QueryResult::GetProviders(result) => match result {
                     Ok(GetProvidersOk::FoundProviders { key, providers }) => {
                         tracing::info!(?key, ?providers, "kademlia found providers");
-                        if let Some(ch) = self.pending_dht_get_provider_record.get_mut(&id) {
-                            let _ = ch.try_send(Ok(providers));
+                        if let Some(ch) = self.pending_dht_get_provider_record.get_mut(&id)
+                            && let Err(e) = ch.try_send(Ok(providers))
+                            && e.is_full()
+                        {
+                            tracing::warn!(
+                                %id,
+                                ?key,
+                                "dropping dht provider result because query channel is full"
+                            );
                         }
                     }
                     Ok(GetProvidersOk::FinishedWithNoAdditionalRecord { closest_peers: _ }) => {
@@ -482,8 +539,13 @@ where
                     Err(e) => {
                         tracing::error!(%e, "error getting providers");
                         if let Some(mut ch) = self.pending_dht_get_provider_record.shift_remove(&id)
+                            && let Err(send_err) = ch.try_send(Err(Error::Dht(e.into())))
+                            && send_err.is_full()
                         {
-                            let _ = ch.try_send(Err(Error::Dht(e.into())));
+                            tracing::warn!(
+                                %id,
+                                "dropping dht provider error because query channel is full"
+                            );
                         }
                     }
                 },
@@ -511,8 +573,14 @@ where
                 QueryResult::GetRecord(result) => match result {
                     Ok(GetRecordOk::FoundRecord(record)) => {
                         tracing::info!(?record, "kademlia get record found");
-                        if let Some(ch) = self.pending_dht_get_record.get_mut(&id) {
-                            let _ = ch.try_send(Ok(record));
+                        if let Some(ch) = self.pending_dht_get_record.get_mut(&id)
+                            && let Err(e) = ch.try_send(Ok(record))
+                            && e.is_full()
+                        {
+                            tracing::warn!(
+                                %id,
+                                "dropping dht record result because query channel is full"
+                            );
                         }
                     }
                     Ok(GetRecordOk::FinishedWithNoAdditionalRecord {
@@ -523,8 +591,14 @@ where
                         }
                     }
                     Err(e) => {
-                        if let Some(mut ch) = self.pending_dht_get_record.shift_remove(&id) {
-                            let _ = ch.try_send(Err(Error::Dht(e.into())));
+                        if let Some(mut ch) = self.pending_dht_get_record.shift_remove(&id)
+                            && let Err(send_err) = ch.try_send(Err(Error::Dht(e.into())))
+                            && send_err.is_full()
+                        {
+                            tracing::warn!(
+                                %id,
+                                "dropping dht record error because query channel is full"
+                            );
                         }
                     }
                 },

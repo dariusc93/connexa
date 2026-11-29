@@ -91,7 +91,7 @@ where
 
                 let topic = libp2p::floodsub::Topic::new(topic);
 
-                let (tx, rx) = mpsc::channel(50);
+                let (tx, rx) = mpsc::channel(self.listener_buffers.floodsub);
 
                 self.floodsub_listener.entry(topic).or_default().push(tx);
 
@@ -155,10 +155,19 @@ where
                 continue;
             };
 
-            // Should we retain the list too for any closed channels?
-
-            for ch in chs {
-                let _ = ch.try_send(event.clone());
+            chs.retain(|ch| !ch.is_closed());
+            for ch in chs.iter_mut() {
+                if let Err(e) = ch.try_send(event.clone())
+                    && e.is_full()
+                {
+                    tracing::warn!(
+                        topic = %topic.id(),
+                        "dropping floodsub event because listener channel is full"
+                    );
+                }
+            }
+            if chs.is_empty() {
+                self.floodsub_listener.shift_remove(&topic);
             }
         }
     }

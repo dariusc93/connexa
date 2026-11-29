@@ -59,6 +59,65 @@ pub enum FileDescLimit {
     Custom(u64),
 }
 
+/// Buffer sizes for event listener channels created by the background task.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct ListenerBufferConfig {
+    /// Buffer size for swarm event listener channels.
+    pub swarm: usize,
+    /// Buffer size for gossipsub event listener channels.
+    #[cfg(feature = "gossipsub")]
+    pub gossipsub: usize,
+    /// Buffer size for floodsub event listener channels.
+    #[cfg(feature = "floodsub")]
+    pub floodsub: usize,
+    /// Buffer size for DHT event listener and streaming query channels.
+    #[cfg(feature = "kad")]
+    pub dht: usize,
+}
+
+impl Default for ListenerBufferConfig {
+    fn default() -> Self {
+        Self {
+            swarm: 50,
+            #[cfg(feature = "gossipsub")]
+            gossipsub: 50,
+            #[cfg(feature = "floodsub")]
+            floodsub: 50,
+            #[cfg(feature = "kad")]
+            dht: 64,
+        }
+    }
+}
+
+impl ListenerBufferConfig {
+    /// Sets the buffer size for swarm event listener channels.
+    pub fn with_swarm(mut self, size: usize) -> Self {
+        self.swarm = size;
+        self
+    }
+
+    /// Sets the buffer size for gossipsub event listener channels.
+    #[cfg(feature = "gossipsub")]
+    pub fn with_gossipsub(mut self, size: usize) -> Self {
+        self.gossipsub = size;
+        self
+    }
+
+    /// Sets the buffer size for floodsub event listener channels.
+    #[cfg(feature = "floodsub")]
+    pub fn with_floodsub(mut self, size: usize) -> Self {
+        self.floodsub = size;
+        self
+    }
+
+    /// Sets the buffer size for DHT event listener and streaming query channels.
+    #[cfg(feature = "kad")]
+    pub fn with_dht(mut self, size: usize) -> Self {
+        self.dht = size;
+        self
+    }
+}
+
 #[allow(clippy::large_enum_variant)]
 enum Identity {
     Explicit(Keypair),
@@ -90,6 +149,7 @@ pub struct ConnexaBuilder<
     context: Ctx,
     custom_behaviour: Option<CustomBehaviourFn<B>>,
     file_descriptor_limits: Option<FileDescLimit>,
+    listener_buffers: ListenerBufferConfig,
     custom_task_callback: Option<TTaskCallback<B, Ctx, Cmd, S, K>>,
     custom_event_callback: Option<TEventCallback<B, Ctx, S, K>>,
     swarm_event_callback: Option<TSwarmEventCallback<B, Ctx, S, K>>,
@@ -358,6 +418,7 @@ where
             custom_behaviour: None,
             context: Ctx::default(),
             file_descriptor_limits: None,
+            listener_buffers: ListenerBufferConfig::default(),
             custom_task_callback: None,
             custom_event_callback: None,
             swarm_event_callback: None,
@@ -405,6 +466,15 @@ where
         self
     }
 
+    /// Configure the channel buffer sizes for event listeners.
+    pub fn set_listener_buffers<F>(mut self, f: F) -> Self
+    where
+        F: FnOnce(ListenerBufferConfig) -> ListenerBufferConfig,
+    {
+        self.listener_buffers = f(self.listener_buffers);
+        self
+    }
+
     /// Set a callback for custom task events.
     pub fn set_custom_task_callback<NewCmd, F>(self, f: F) -> ConnexaBuilder<B, Ctx, NewCmd, S, K>
     where
@@ -419,6 +489,7 @@ where
             context: self.context,
             custom_behaviour: self.custom_behaviour,
             file_descriptor_limits: self.file_descriptor_limits,
+            listener_buffers: self.listener_buffers,
             custom_task_callback: Some(Box::new(f)),
             custom_event_callback: self.custom_event_callback,
             swarm_event_callback: self.swarm_event_callback,
@@ -514,6 +585,7 @@ where
             context,
             custom_behaviour: self.custom_behaviour,
             file_descriptor_limits: self.file_descriptor_limits,
+            listener_buffers: self.listener_buffers,
             custom_task_callback: preserve_callback(
                 self.custom_task_callback,
                 "custom_task_callback",
@@ -559,6 +631,7 @@ where
             context: self.context,
             custom_behaviour: self.custom_behaviour,
             file_descriptor_limits: self.file_descriptor_limits,
+            listener_buffers: self.listener_buffers,
             custom_task_callback: preserve_callback(
                 self.custom_task_callback,
                 "custom_task_callback",
@@ -635,6 +708,7 @@ where
             context: self.context,
             custom_behaviour: self.custom_behaviour,
             file_descriptor_limits: self.file_descriptor_limits,
+            listener_buffers: self.listener_buffers,
             custom_task_callback: preserve_callback(
                 self.custom_task_callback,
                 "custom_task_callback",
@@ -941,6 +1015,7 @@ where
             context: self.context,
             custom_behaviour: Some(Box::new(move |keypair| f(keypair).map_err(Error::from))),
             file_descriptor_limits: self.file_descriptor_limits,
+            listener_buffers: self.listener_buffers,
             custom_task_callback: preserve_callback(
                 self.custom_task_callback,
                 "custom_task_callback",
@@ -1181,6 +1256,7 @@ where
             context,
             custom_behaviour,
             file_descriptor_limits,
+            listener_buffers,
             custom_task_callback,
             custom_event_callback,
             swarm_event_callback,
@@ -1286,6 +1362,7 @@ where
         let swarm = Swarm::new(transport, behaviour, peer_id, swarm_config);
 
         let mut connexa_task = ConnexaTask::with_context(swarm, keychain.clone(), context);
+        connexa_task.set_listener_buffers(listener_buffers);
 
         if let Some(preload_callback) = preload_callback {
             let swarm = connexa_task.swarm.as_mut().expect("valid swarm");

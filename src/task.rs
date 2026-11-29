@@ -33,6 +33,7 @@ mod swarm;
 mod upnp;
 
 use crate::behaviour::BehaviourEvent;
+use crate::builder::ListenerBufferConfig;
 use crate::error::{ConnexaResult, Error, Protocol};
 use crate::keystore::{Keychain, store::memory::MemoryKeystore};
 use crate::types::{Command, ConnexaSwarmEvent, SwarmCommand};
@@ -178,6 +179,7 @@ where
 
     pub cleanup_timer: Delay,
     pub cleanup_interval: Duration,
+    pub listener_buffers: ListenerBufferConfig,
 }
 
 impl<X, C: NetworkBehaviour, S, T, K> ConnexaTask<X, C, S, T, K>
@@ -243,6 +245,7 @@ where
             peerstore_ops: Default::default(),
             cleanup_timer: Delay::new(duration),
             cleanup_interval: duration,
+            listener_buffers: ListenerBufferConfig::default(),
             pending_connection: IndexMap::new(),
             pending_disconnection_by_peer_id: IndexMap::new(),
             pending_disconnection_by_connection_id: IndexMap::new(),
@@ -263,6 +266,10 @@ where
 
     pub fn set_context(&mut self, context: X) {
         self.context = context;
+    }
+
+    pub fn set_listener_buffers(&mut self, buffers: ListenerBufferConfig) {
+        self.listener_buffers = buffers;
     }
 
     pub fn set_command_receiver(&mut self, command_receiver: mpsc::Receiver<Command<T>>) {
@@ -320,8 +327,7 @@ where
         match command {
             Command::Swarm(swarm_command) => match swarm_command {
                 SwarmCommand::Listener { resp } => {
-                    // TODO: Make buffer adjustable via config
-                    let (tx, rx) = mpsc::channel(50);
+                    let (tx, rx) = mpsc::channel(self.listener_buffers.swarm);
                     self.connection_listeners.push(tx);
                     let _ = resp.send(rx);
                 }

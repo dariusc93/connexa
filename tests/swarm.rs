@@ -686,3 +686,33 @@ async fn test_command_burst_beyond_poll_limit() {
     assert_eq!(results.len(), COUNT);
     assert!(results.into_iter().all(|connected| !connected));
 }
+
+#[cfg_attr(not(target_arch = "wasm32"), tokio::test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+async fn test_custom_swarm_listener_buffer_size() {
+    use connexa::prelude::DefaultConnexaBuilder;
+    use futures::FutureExt;
+
+    let node = DefaultConnexaBuilder::new_identity()
+        .enable_memory_transport()
+        .set_listener_buffers(|cfg| cfg.with_swarm(1))
+        .build()
+        .await
+        .unwrap();
+
+    // Do not drain the listener yet so the bounded channel fills up
+    let mut listener = node.swarm().listener().await.unwrap();
+
+    for _ in 0..5 {
+        let addr: Multiaddr = "/memory/0".parse().unwrap();
+        node.swarm().listen_on(addr).await.unwrap();
+    }
+
+    // futures::channel::mpsc::channel(1) holds buffer (1) + 1 sender slot = 2 items
+    let mut buffered = 0;
+    while let Some(Some(event)) = listener.next().now_or_never() {
+        assert!(matches!(event, ConnexaSwarmEvent::NewListenAddr { .. }));
+        buffered += 1;
+    }
+    assert_eq!(buffered, 2);
+}

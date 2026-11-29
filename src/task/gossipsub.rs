@@ -112,7 +112,7 @@ where
                     return;
                 }
 
-                let (tx, rx) = mpsc::channel(50);
+                let (tx, rx) = mpsc::channel(self.listener_buffers.gossipsub);
 
                 self.gossipsub_listener.entry(topic).or_default().push(tx);
 
@@ -184,9 +184,19 @@ where
             return;
         };
 
-        // Should we retain the list too for any closed channels?
-        for ch in chs {
-            let _ = ch.try_send(event.clone());
+        chs.retain(|ch| !ch.is_closed());
+        for ch in chs.iter_mut() {
+            if let Err(e) = ch.try_send(event.clone())
+                && e.is_full()
+            {
+                tracing::warn!(
+                    %topic,
+                    "dropping gossipsub event because listener channel is full"
+                );
+            }
+        }
+        if chs.is_empty() {
+            self.gossipsub_listener.shift_remove(&topic);
         }
     }
 }

@@ -18,6 +18,24 @@ where
     C::ToSwarm: Debug,
     S: Store,
 {
+    fn broadcast_swarm_event(
+        &mut self,
+        event_name: &'static str,
+        make_event: impl Fn() -> ConnexaSwarmEvent,
+    ) {
+        self.connection_listeners.retain(|ch| !ch.is_closed());
+        for ch in self.connection_listeners.iter_mut() {
+            if let Err(e) = ch.try_send(make_event())
+                && e.is_full()
+            {
+                tracing::warn!(
+                    event = event_name,
+                    "dropping swarm event because listener channel is full"
+                );
+            }
+        }
+    }
+
     pub fn process_swarm_event(&mut self, event: SwarmEvent<BehaviourEvent<C, S>>) {
         let Some(swarm) = self.swarm.as_mut() else {
             return;
@@ -37,18 +55,14 @@ where
                 if let Some(sender) = self.pending_connection.shift_remove(&connection_id) {
                     let _ = sender.send(Ok(connection_id));
                 }
-                self.connection_listeners.retain(|ch| !ch.is_closed());
-
-                for ch in self.connection_listeners.iter_mut() {
-                    if let Err(e) = ch.try_send(ConnexaSwarmEvent::ConnectionEstablished {
+                self.broadcast_swarm_event("connection_established", || {
+                    ConnexaSwarmEvent::ConnectionEstablished {
                         peer_id,
                         connection_id,
                         endpoint: endpoint.clone(),
                         established: num_established.get(),
-                    }) {
-                        tracing::warn!(%peer_id, %connection_id, ?endpoint, %num_established, error=%e, "failed to send connection established event");
                     }
-                }
+                });
             }
             SwarmEvent::ConnectionClosed {
                 peer_id,
@@ -86,19 +100,15 @@ where
                     }
                 }
 
-                self.connection_listeners.retain(|ch| !ch.is_closed());
-
-                for ch in self.connection_listeners.iter_mut() {
-                    if let Err(e) = ch.try_send(ConnexaSwarmEvent::ConnectionClosed {
+                self.broadcast_swarm_event("connection_closed", || {
+                    ConnexaSwarmEvent::ConnectionClosed {
                         peer_id,
                         connection_id,
                         endpoint: endpoint.clone(),
                         num_established,
                         cause: cause.clone(),
-                    }) {
-                        tracing::warn!(%peer_id, %connection_id, ?endpoint, %num_established, error=%e, "failed to send connection closed event");
                     }
-                }
+                });
 
                 #[cfg(feature = "rendezvous")]
                 if num_established == 0 {
@@ -111,15 +121,13 @@ where
                 send_back_addr,
             } => {
                 tracing::info!(%connection_id, ?local_addr, ?send_back_addr, "incoming connection");
-                for ch in self.connection_listeners.iter_mut() {
-                    if let Err(e) = ch.try_send(ConnexaSwarmEvent::IncomingConnection {
+                self.broadcast_swarm_event("incoming_connection", || {
+                    ConnexaSwarmEvent::IncomingConnection {
                         connection_id,
                         local_addr: local_addr.clone(),
                         send_back_addr: send_back_addr.clone(),
-                    }) {
-                        tracing::warn!(%connection_id, ?local_addr, ?send_back_addr, error=%e, "failed to send incoming connection error event");
                     }
-                }
+                });
             }
             SwarmEvent::IncomingConnectionError {
                 peer_id,
@@ -131,17 +139,15 @@ where
                 tracing::error!(?peer_id, %connection_id, ?local_addr, ?send_back_addr, error=%error, "incoming connection error");
                 let error = ArcError::new(error);
 
-                for ch in self.connection_listeners.iter_mut() {
-                    if let Err(e) = ch.try_send(ConnexaSwarmEvent::IncomingConnectionError {
+                self.broadcast_swarm_event("incoming_connection_error", || {
+                    ConnexaSwarmEvent::IncomingConnectionError {
                         peer_id,
                         connection_id,
                         local_addr: local_addr.clone(),
                         send_back_addr: send_back_addr.clone(),
                         error: error.clone(),
-                    }) {
-                        tracing::warn!(?peer_id, %connection_id, ?local_addr, ?send_back_addr, error=%e, "failed to send incoming connection error event");
                     }
-                }
+                });
             }
             SwarmEvent::OutgoingConnectionError {
                 connection_id,
@@ -154,15 +160,13 @@ where
                     let _ = sender.send(Err(Error::Dial(error.clone())));
                 }
 
-                for ch in self.connection_listeners.iter_mut() {
-                    if let Err(e) = ch.try_send(ConnexaSwarmEvent::OutgoingConnectionError {
+                self.broadcast_swarm_event("outgoing_connection_error", || {
+                    ConnexaSwarmEvent::OutgoingConnectionError {
                         connection_id,
                         peer_id,
                         error: error.clone(),
-                    }) {
-                        tracing::warn!(%connection_id, ?peer_id, error=%e, "failed to send outgoing connection error event");
                     }
-                }
+                });
             }
             SwarmEvent::NewListenAddr {
                 listener_id,
@@ -178,14 +182,12 @@ where
                     .or_default()
                     .push(address.clone());
 
-                for ch in self.connection_listeners.iter_mut() {
-                    if let Err(e) = ch.try_send(ConnexaSwarmEvent::NewListenAddr {
+                self.broadcast_swarm_event("new_listen_addr", || {
+                    ConnexaSwarmEvent::NewListenAddr {
                         id: listener_id,
                         address: address.clone(),
-                    }) {
-                        tracing::warn!(%listener_id, %address, error=%e, "failed to send connection established event");
                     }
-                }
+                });
             }
             SwarmEvent::ExpiredListenAddr {
                 listener_id,
@@ -200,14 +202,12 @@ where
                     }
                 }
 
-                for ch in self.connection_listeners.iter_mut() {
-                    if let Err(e) = ch.try_send(ConnexaSwarmEvent::ListenAddrExpired {
+                self.broadcast_swarm_event("expired_listen_addr", || {
+                    ConnexaSwarmEvent::ListenAddrExpired {
                         id: listener_id,
                         address: address.clone(),
-                    }) {
-                        tracing::warn!(%listener_id, %address, error=%e, "failed to send connection established event");
                     }
-                }
+                });
             }
             SwarmEvent::ListenerClosed {
                 listener_id,
@@ -231,14 +231,12 @@ where
                     let _ = ch.send(reason.map_err(Error::from));
                 }
 
-                for ch in self.connection_listeners.iter_mut() {
-                    if let Err(e) = ch.try_send(ConnexaSwarmEvent::ListenAddrClosed {
+                self.broadcast_swarm_event("listener_closed", || {
+                    ConnexaSwarmEvent::ListenAddrClosed {
                         id: listener_id,
                         addresses: addresses.clone(),
-                    }) {
-                        tracing::warn!(%listener_id, ?addresses, error=%e, "failed to send connection established event");
                     }
-                }
+                });
             }
             SwarmEvent::ListenerError { listener_id, error } => {
                 tracing::error!(%listener_id, error=%error, "listener error");
@@ -252,34 +250,28 @@ where
             SwarmEvent::NewExternalAddrCandidate { .. } => {}
             SwarmEvent::ExternalAddrConfirmed { address } => {
                 tracing::debug!(%address, "external address confirmed");
-                for ch in self.connection_listeners.iter_mut() {
-                    if let Err(e) = ch.try_send(ConnexaSwarmEvent::NewExternalAddr {
+                self.broadcast_swarm_event("external_addr_confirmed", || {
+                    ConnexaSwarmEvent::NewExternalAddr {
                         address: address.clone(),
-                    }) {
-                        tracing::warn!(%address, error=%e, "failed to send external address confirmed event");
                     }
-                }
+                });
             }
             SwarmEvent::ExternalAddrExpired { address } => {
                 tracing::debug!(%address, "external address expired");
-                for ch in self.connection_listeners.iter_mut() {
-                    if let Err(e) = ch.try_send(ConnexaSwarmEvent::ExternalAddrExpired {
+                self.broadcast_swarm_event("external_addr_expired", || {
+                    ConnexaSwarmEvent::ExternalAddrExpired {
                         address: address.clone(),
-                    }) {
-                        tracing::warn!(%address, error=%e, "failed to send external address expired event");
                     }
-                }
+                });
             }
             SwarmEvent::NewExternalAddrOfPeer { peer_id, address } => {
                 tracing::debug!(%peer_id, %address, "new external address of peer");
-                for ch in self.connection_listeners.iter_mut() {
-                    if let Err(e) = ch.try_send(ConnexaSwarmEvent::ExternalAddrOfPeer {
+                self.broadcast_swarm_event("external_addr_of_peer", || {
+                    ConnexaSwarmEvent::ExternalAddrOfPeer {
                         peer_id,
                         address: address.clone(),
-                    }) {
-                        tracing::warn!(%peer_id, %address, error=%e, "failed to send external address of peer event");
                     }
-                }
+                });
             }
             _ => {}
         }
