@@ -4,6 +4,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+const WORK_DIR: &str = ".tmp";
 const JOURNAL: &str = "connexa-journal";
 const COMMITTED: &str = "connexa-committed";
 const STAGING: &str = "connexa-staging";
@@ -31,11 +32,14 @@ impl FilesystemKeystore {
 
     fn entry_path(&self, label: &str) -> Result<PathBuf> {
         crate::keystore::validate_label(label)?;
+        if label == WORK_DIR {
+            return Err(Error::InvalidLabel(label.to_owned()));
+        }
         Ok(self.dir.join(label))
     }
 
     fn work_dir(&self) -> PathBuf {
-        self.dir.join(".tmp")
+        self.dir.join(WORK_DIR)
     }
 
     // The job keeps the file lock even if the caller is cancelled.
@@ -188,7 +192,7 @@ impl FilesystemKeystore {
             // Check every label before restoring files.
             for (label, _) in &journal.originals {
                 crate::keystore::validate_label(label).map_err(io::Error::other)?;
-                if label == ".tmp" {
+                if label == WORK_DIR {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "invalid journal label",
@@ -232,6 +236,9 @@ impl Keystore for FilesystemKeystore {
         if entries.is_empty() {
             return self.access(false, (), |_| Ok(())).await;
         }
+        for entry in &entries {
+            self.entry_path(&entry.metadata.label)?;
+        }
         self.access(true, (), move |store| {
             store.commit_batch(entries, |_| Ok(()))
         })
@@ -258,7 +265,7 @@ impl Keystore for FilesystemKeystore {
                 let entry = entry.map_err(Error::Backend)?;
                 let file_type = entry.file_type().map_err(Error::Backend)?;
                 if !file_type.is_file() {
-                    if file_type.is_dir() && entry.file_name() == ".tmp" {
+                    if file_type.is_dir() && entry.file_name() == WORK_DIR {
                         continue;
                     }
                     return Err(Error::Backend(io::Error::new(
@@ -804,15 +811,22 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_unsafe_label() {
-        let store = FilesystemKeystore::new(std::env::temp_dir());
-        assert!(matches!(
-            store.get("../escape").await,
-            Err(Error::InvalidLabel(_))
-        ));
-        assert!(matches!(
-            store.remove("a/b").await,
-            Err(Error::InvalidLabel(_))
-        ));
+        let dir = TestDir::new();
+        let store = dir.store();
+        for bad in ["../escape", "a/b", ".tmp"] {
+            assert!(
+                matches!(store.put(entry(bad, 1)).await, Err(Error::InvalidLabel(_))),
+                "put({bad:?}) should be rejected"
+            );
+            assert!(
+                matches!(store.get(bad).await, Err(Error::InvalidLabel(_))),
+                "get({bad:?}) should be rejected"
+            );
+            assert!(
+                matches!(store.remove(bad).await, Err(Error::InvalidLabel(_))),
+                "remove({bad:?}) should be rejected"
+            );
+        }
     }
 
     #[cfg(all(unix, feature = "ed25519"))]
