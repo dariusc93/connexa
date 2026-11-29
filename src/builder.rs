@@ -55,7 +55,7 @@ use std::any::Any;
 #[cfg(feature = "quic")]
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
-use tracing::Span;
+use tracing::{Instrument, Span};
 
 #[derive(Debug, Copy, Clone)]
 pub enum FileDescLimit {
@@ -189,6 +189,7 @@ pub struct ConnexaBuilder<
 {
     identity: Identity,
     keychain: Keychain<K>,
+    span: Option<Span>,
     context: Ctx,
     custom_behaviour: Option<CustomBehaviourFn<B>>,
     file_descriptor_limits: Option<FileDescLimit>,
@@ -460,6 +461,7 @@ where
         Self {
             identity,
             keychain,
+            span: None,
             custom_behaviour: None,
             context: Ctx::default(),
             file_descriptor_limits: None,
@@ -522,6 +524,14 @@ where
         self
     }
 
+    /// Sets an explicit tracing span for the background swarm task.
+    ///
+    /// If not set, the span active when `build` is called (`Span::current()`) is used.
+    pub fn set_span(mut self, span: Span) -> Self {
+        self.span = Some(span);
+        self
+    }
+
     /// Configure which addresses received via Identify are automatically added to Kademlia.
     #[cfg(all(feature = "identify", feature = "kad"))]
     pub fn set_identify_kad_address_filter(mut self, filter: IdentifyKadAddressFilter) -> Self {
@@ -540,6 +550,7 @@ where
         ConnexaBuilder {
             identity: self.identity,
             keychain: self.keychain,
+            span: self.span,
             context: self.context,
             custom_behaviour: self.custom_behaviour,
             file_descriptor_limits: self.file_descriptor_limits,
@@ -638,6 +649,7 @@ where
         ConnexaBuilder {
             identity: self.identity,
             keychain: self.keychain,
+            span: self.span,
             context,
             custom_behaviour: self.custom_behaviour,
             file_descriptor_limits: self.file_descriptor_limits,
@@ -686,6 +698,7 @@ where
         ConnexaBuilder {
             identity: self.identity,
             keychain,
+            span: self.span,
             context: self.context,
             custom_behaviour: self.custom_behaviour,
             file_descriptor_limits: self.file_descriptor_limits,
@@ -765,6 +778,7 @@ where
         ConnexaBuilder {
             identity: self.identity,
             keychain: self.keychain,
+            span: self.span,
             context: self.context,
             custom_behaviour: self.custom_behaviour,
             file_descriptor_limits: self.file_descriptor_limits,
@@ -1074,6 +1088,7 @@ where
         ConnexaBuilder {
             identity: self.identity,
             keychain: self.keychain,
+            span: self.span,
             context: self.context,
             custom_behaviour: Some(Box::new(move |keypair| f(keypair).map_err(Error::from))),
             file_descriptor_limits: self.file_descriptor_limits,
@@ -1317,6 +1332,7 @@ where
         let ConnexaBuilder {
             identity,
             keychain,
+            span,
             context,
             custom_behaviour,
             file_descriptor_limits,
@@ -1387,7 +1403,7 @@ where
 
         let custom_transport = custom_transport.map(|f| f(&keypair)).transpose()?;
 
-        let span = Span::current();
+        let span = span.unwrap_or_else(Span::current);
 
         if let Some(limit) = file_descriptor_limits {
             #[cfg(unix)]
@@ -1433,19 +1449,22 @@ where
         connexa_task.set_identify_kad_address_filter(identify_kad_address_filter);
 
         if let Some(preload_callback) = preload_callback {
+            let _entered = span.enter();
             let swarm = connexa_task.swarm.as_mut().expect("valid swarm");
             preload_callback(&keypair, swarm, &keychain, &mut connexa_task.context);
         }
 
+        let task_span = span.clone();
         let to_task = async_rt::task::spawn_coroutine_with_receiver_and_context(
             (
+                task_span,
                 custom_task_callback,
                 custom_event_callback,
                 swarm_event_callback,
                 custom_pollable_callback,
                 connexa_task,
             ),
-            |(tcb, ecb, scb, pcb, mut ctx), rx| async move {
+            |(task_span, tcb, ecb, scb, pcb, mut ctx), rx| async move {
                 if let Some(tcb) = tcb {
                     ctx.set_task_callback(tcb);
                 }
@@ -1460,7 +1479,7 @@ where
                     ctx.set_pollable_callback(pcb);
                 }
 
-                ctx.await
+                ctx.instrument(task_span).await
             },
         );
 

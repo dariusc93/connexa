@@ -57,7 +57,6 @@ use std::fmt::Debug;
 use tracing::Span;
 
 pub struct Connexa<T = (), K = MemoryKeystore> {
-    #[allow(dead_code)]
     span: Span,
     keypair: Keypair,
     keychain: Keychain<K>,
@@ -186,6 +185,11 @@ where
     /// Keypair that was used during initialization
     pub fn keypair(&self) -> &Keypair {
         &self.keypair
+    }
+
+    /// Returns the tracing span captured when this node was built.
+    pub fn span(&self) -> &Span {
+        &self.span
     }
 
     /// The keychain associated with this instance.

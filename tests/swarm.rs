@@ -716,3 +716,77 @@ async fn test_custom_swarm_listener_buffer_size() {
     }
     assert_eq!(buffered, 2);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn test_connexa_task_inherits_captured_span() {
+    use connexa::prelude::DefaultConnexaBuilder;
+    use futures::channel::oneshot;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    // Minimal subscriber that records entered span IDs on the current thread
+    struct IdSubscriber {
+        next_id: AtomicU64,
+    }
+
+    thread_local! {
+        static ENTERED_SPANS: std::cell::RefCell<Vec<tracing::span::Id>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    impl tracing::Subscriber for IdSubscriber {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            let raw = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+            tracing::span::Id::from_u64(raw)
+        }
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+        fn event(&self, _event: &tracing::Event<'_>) {}
+        fn enter(&self, span: &tracing::span::Id) {
+            ENTERED_SPANS.with(|stack| stack.borrow_mut().push(span.clone()));
+        }
+        fn exit(&self, _span: &tracing::span::Id) {
+            ENTERED_SPANS.with(|stack| {
+                stack.borrow_mut().pop();
+            });
+        }
+    }
+
+    let dispatch = tracing::Dispatch::new(IdSubscriber {
+        next_id: AtomicU64::new(0),
+    });
+    let _guard = tracing::dispatcher::set_default(&dispatch);
+
+    let build_span = tracing::info_span!("connexa_test_span");
+    let expected_id = build_span.id().expect("subscriber assigns span id");
+
+    let node = DefaultConnexaBuilder::new_identity()
+        .enable_memory_transport()
+        .set_span(build_span)
+        .set_custom_task_callback(
+            |_swarm, _keychain, _ctx, resp: oneshot::Sender<Option<tracing::span::Id>>| {
+                let active = ENTERED_SPANS.with(|stack| stack.borrow().last().cloned());
+                let _ = resp.send(active);
+            },
+        )
+        .build()
+        .await
+        .unwrap();
+
+    assert_eq!(node.span().id(), Some(expected_id.clone()));
+    // Outside the background task the span is not entered on this thread
+    assert!(ENTERED_SPANS.with(|stack| stack.borrow().is_empty()));
+
+    let (tx, rx) = oneshot::channel();
+    node.send_custom_event(tx).await.unwrap();
+    let task_span_id = rx
+        .timeout(common::DEFAULT_TIMEOUT)
+        .await
+        .expect("custom command should resolve")
+        .unwrap();
+
+    assert_eq!(task_span_id, Some(expected_id));
+}
