@@ -61,29 +61,29 @@ where
                 let pending_ch_by_connection_id = self
                     .pending_disconnection_by_connection_id
                     .shift_remove(&connection_id);
-                let pending_ch_by_peer_id =
-                    self.pending_disconnection_by_peer_id.shift_remove(&peer_id);
+                let pending_ch_by_peer_id = if num_established == 0 {
+                    self.pending_disconnection_by_peer_id.shift_remove(&peer_id)
+                } else {
+                    None
+                };
 
                 let cause = cause.map(ArcError::new);
 
-                let ret = match cause.clone() {
+                let make_ret = || match cause.clone() {
                     Some(e) => Err(std::io::Error::other(e).into()),
                     None => Ok(()),
                 };
 
-                match (pending_ch_by_connection_id, pending_ch_by_peer_id) {
-                    (Some(ch), None) => {
-                        let _ = ch.send(ret);
+                if let Some(waiters) = pending_ch_by_connection_id {
+                    for ch in waiters {
+                        let _ = ch.send(make_ret());
                     }
-                    (None, Some(ch)) => {
-                        let _ = ch.send(ret);
+                }
+
+                if let Some(waiters) = pending_ch_by_peer_id {
+                    for ch in waiters {
+                        let _ = ch.send(make_ret());
                     }
-                    (Some(ch_left), Some(ch_right)) => {
-                        // Since there is an attempt to disconnect the peer as well, we will respond to both pending request with the peer containing the "cause", if any.
-                        let _ = ch_left.send(Ok(()));
-                        let _ = ch_right.send(ret);
-                    }
-                    (None, None) => {}
                 }
 
                 self.connection_listeners.retain(|ch| !ch.is_closed());

@@ -141,8 +141,8 @@ where
 
     pub pending_connection: IndexMap<ConnectionId, oneshot::Sender<ConnexaResult<ConnectionId>>>,
     pub pending_disconnection_by_connection_id:
-        IndexMap<ConnectionId, oneshot::Sender<ConnexaResult<()>>>,
-    pub pending_disconnection_by_peer_id: IndexMap<PeerId, oneshot::Sender<ConnexaResult<()>>>,
+        IndexMap<ConnectionId, Vec<oneshot::Sender<ConnexaResult<()>>>>,
+    pub pending_disconnection_by_peer_id: IndexMap<PeerId, Vec<oneshot::Sender<ConnexaResult<()>>>>,
 
     pub pending_listen_on: IndexMap<ListenerId, oneshot::Sender<ConnexaResult<ListenerId>>>,
     pub pending_remove_listener: IndexMap<ListenerId, oneshot::Sender<ConnexaResult<()>>>,
@@ -315,18 +315,36 @@ where
                 SwarmCommand::Disconnect { target_type, resp } => match target_type {
                     ConnectionTarget::PeerId(peer_id) => {
                         if swarm.disconnect_peer_id(peer_id).is_err() {
+                            if let Some(waiters) =
+                                self.pending_disconnection_by_peer_id.get_mut(&peer_id)
+                            {
+                                waiters.push(resp);
+                                return;
+                            }
                             let _ = resp.send(Err(Error::NotConnected(peer_id)));
                             return;
                         }
-                        self.pending_disconnection_by_peer_id.insert(peer_id, resp);
+                        self.pending_disconnection_by_peer_id
+                            .entry(peer_id)
+                            .or_default()
+                            .push(resp);
                     }
                     ConnectionTarget::ConnectionId(connection_id) => {
                         if !swarm.close_connection(connection_id) {
+                            if let Some(waiters) = self
+                                .pending_disconnection_by_connection_id
+                                .get_mut(&connection_id)
+                            {
+                                waiters.push(resp);
+                                return;
+                            }
                             let _ = resp.send(Err(Error::NotFound("connection".into())));
                             return;
                         }
                         self.pending_disconnection_by_connection_id
-                            .insert(connection_id, resp);
+                            .entry(connection_id)
+                            .or_default()
+                            .push(resp);
                     }
                 },
                 SwarmCommand::ConnectedPeers { resp } => {

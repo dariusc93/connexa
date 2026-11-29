@@ -3,7 +3,7 @@ mod common;
 use connexa::prelude::{ConnexaSwarmEvent, Multiaddr, PeerId};
 use futures::StreamExt;
 use futures_timeout::TimeoutExt;
-use libp2p::swarm::dial_opts::DialOpts;
+use libp2p::swarm::dial_opts::{DialOpts, PeerCondition};
 use std::time::Duration;
 
 use crate::common::spawn_connexa_with_default_key;
@@ -216,6 +216,111 @@ async fn test_disconnect_by_connection_id() {
     // Verify disconnection
     let is_connected = node2.swarm().is_connected(node1_peer_id).await.unwrap();
     assert!(!is_connected);
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), tokio::test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+async fn test_disconnect_by_peer_id_multiple_connections() {
+    let [
+        (_node1, node1_peer_id, node1_addr),
+        (node2, _node2_peer_id, _node2_addr),
+    ] = common::spawn_connexa_nodes_with_default_keys::<2>().await;
+
+    let conn1 = node2
+        .swarm()
+        .dial(
+            DialOpts::peer_id(node1_peer_id)
+                .condition(PeerCondition::Always)
+                .addresses(vec![node1_addr.clone()])
+                .build(),
+        )
+        .await
+        .unwrap();
+    let conn2 = node2
+        .swarm()
+        .dial(
+            DialOpts::peer_id(node1_peer_id)
+                .condition(PeerCondition::Always)
+                .addresses(vec![node1_addr])
+                .build(),
+        )
+        .await
+        .unwrap();
+    assert_ne!(conn1, conn2);
+
+    let mut listener = node2.swarm().listener().await.unwrap();
+
+    node2
+        .swarm()
+        .disconnect(node1_peer_id)
+        .timeout(common::DEFAULT_TIMEOUT)
+        .await
+        .expect("disconnect should complete")
+        .unwrap();
+
+    assert!(!node2.swarm().is_connected(node1_peer_id).await.unwrap());
+
+    let mut closed_events = Vec::new();
+    async {
+        while closed_events.len() < 2 {
+            if let Some(ConnexaSwarmEvent::ConnectionClosed {
+                peer_id,
+                num_established,
+                ..
+            }) = listener.next().await
+                && peer_id == node1_peer_id
+            {
+                closed_events.push(num_established);
+            }
+        }
+    }
+    .timeout(common::DEFAULT_TIMEOUT)
+    .await
+    .expect("both connections should emit ConnectionClosed");
+
+    assert_eq!(closed_events, vec![1, 0]);
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), tokio::test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+async fn test_concurrent_disconnect_by_peer_id() {
+    let [
+        (_node1, node1_peer_id, node1_addr),
+        (node2, _node2_peer_id, _node2_addr),
+    ] = common::spawn_connexa_nodes_with_default_keys::<2>().await;
+
+    node2.swarm().dial(node1_addr).await.unwrap();
+    assert!(node2.swarm().is_connected(node1_peer_id).await.unwrap());
+
+    let (res1, res2) = futures::join!(
+        async { node2.swarm().disconnect(node1_peer_id).await },
+        async { node2.swarm().disconnect(node1_peer_id).await },
+    );
+
+    assert!(res1.is_ok(), "first disconnect failed: {res1:?}");
+    assert!(res2.is_ok(), "second disconnect failed: {res2:?}");
+    assert!(!node2.swarm().is_connected(node1_peer_id).await.unwrap());
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), tokio::test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+async fn test_concurrent_disconnect_by_connection_id() {
+    let [
+        (_node1, node1_peer_id, node1_addr),
+        (node2, _node2_peer_id, _node2_addr),
+    ] = common::spawn_connexa_nodes_with_default_keys::<2>().await;
+
+    let connection_id = node2.swarm().dial(node1_addr).await.unwrap();
+    assert!(node2.swarm().is_connected(node1_peer_id).await.unwrap());
+
+    let (res1, res2) = futures::join!(
+        async { node2.swarm().disconnect(connection_id).await },
+        async { node2.swarm().disconnect(connection_id).await },
+    );
+
+    assert!(res1.is_ok(), "first disconnect failed: {res1:?}");
+    assert!(res2.is_ok(), "second disconnect failed: {res2:?}");
+    assert!(!node2.swarm().is_connected(node1_peer_id).await.unwrap());
 }
 
 // TODO: Uncomment when re-adding peer store
