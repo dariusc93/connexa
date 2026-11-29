@@ -482,3 +482,135 @@ async fn test_external_addresses_add_remove() {
     let addrs = node.swarm().external_addresses().await.unwrap();
     assert_eq!(addrs.len(), 1);
 }
+
+#[cfg_attr(not(target_arch = "wasm32"), tokio::test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+async fn test_pollable_callback_handles_ready_and_burst_reschedule() {
+    use connexa::builder::ConnexaBuilder;
+    use futures::channel::mpsc;
+    use std::task::Poll;
+
+    #[derive(Default)]
+    struct PollCtx {
+        rx: Option<mpsc::UnboundedReceiver<usize>>,
+        tx: Option<mpsc::UnboundedSender<usize>>,
+    }
+
+    let (in_tx, in_rx) = mpsc::unbounded();
+    let (out_tx, mut out_rx) = mpsc::unbounded();
+
+    let _node = ConnexaBuilder::<
+        connexa::behaviour::dummy::Behaviour,
+        PollCtx,
+        (),
+        connexa::behaviour::peer_store::store::memory::MemoryStore,
+    >::new_identity()
+        .enable_memory_transport()
+        .set_context(PollCtx {
+            rx: Some(in_rx),
+            tx: Some(out_tx),
+        })
+        .set_pollable_callback(|cx, _swarm, _keychain, ctx| {
+            let Some(rx) = ctx.rx.as_mut() else {
+                return Poll::Pending;
+            };
+            match rx.poll_next_unpin(cx) {
+                Poll::Ready(Some(value)) => {
+                    if let Some(tx) = ctx.tx.as_ref() {
+                        let _ = tx.unbounded_send(value);
+                    }
+                    Poll::Ready(())
+                }
+                Poll::Ready(None) => {
+                    ctx.rx = None;
+                    Poll::Pending
+                }
+                Poll::Pending => Poll::Pending,
+            }
+        })
+        .build()
+        .await
+        .unwrap();
+
+    // Send more items than the per-tick burst limit (64) to exercise both immediate re-poll and reschedule.
+    const COUNT: usize = 80;
+    for i in 0..COUNT {
+        in_tx.unbounded_send(i).unwrap();
+    }
+
+    let received = async {
+        let mut items = Vec::with_capacity(COUNT);
+        while items.len() < COUNT {
+            items.push(out_rx.next().await.expect("output channel open"));
+        }
+        items
+    }
+    .timeout(common::DEFAULT_TIMEOUT)
+    .await
+    .expect("all items should be drained by pollable callback");
+
+    assert_eq!(received, (0..COUNT).collect::<Vec<_>>());
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), tokio::test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+async fn test_pollable_callback_drives_swarm_immediately() {
+    use connexa::builder::ConnexaBuilder;
+    use futures::FutureExt;
+    use futures::channel::oneshot;
+    use std::task::Poll;
+
+    #[derive(Default)]
+    struct DialCtx {
+        dial_rx: Option<oneshot::Receiver<Multiaddr>>,
+    }
+
+    let [(node1, _node1_peer_id, node1_addr)] =
+        common::spawn_connexa_nodes_with_default_keys::<1>().await;
+    let mut node1_events = node1.swarm().listener().await.unwrap();
+
+    let (dial_tx, dial_rx) = oneshot::channel();
+
+    let node2 = ConnexaBuilder::<
+        connexa::behaviour::dummy::Behaviour,
+        DialCtx,
+        (),
+        connexa::behaviour::peer_store::store::memory::MemoryStore,
+    >::new_identity()
+        .enable_memory_transport()
+        .set_context(DialCtx {
+            dial_rx: Some(dial_rx),
+        })
+        .set_pollable_callback(|cx, swarm, _keychain, ctx| {
+            if let Some(rx) = ctx.dial_rx.as_mut()
+                && let Poll::Ready(result) = rx.poll_unpin(cx)
+            {
+                ctx.dial_rx = None;
+                if let Ok(addr) = result {
+                    swarm.dial(addr).expect("valid dial address");
+                }
+            }
+            Poll::Pending
+        })
+        .build()
+        .await
+        .unwrap();
+
+    let node2_peer_id = node2.keypair().public().to_peer_id();
+    dial_tx.send(node1_addr).unwrap();
+
+    // Don't send any commands to node2 so the pollable callback's dial has to run on its own
+    async {
+        loop {
+            if let Some(ConnexaSwarmEvent::ConnectionEstablished { peer_id, .. }) =
+                node1_events.next().await
+                && peer_id == node2_peer_id
+            {
+                break;
+            }
+        }
+    }
+    .timeout(common::DEFAULT_TIMEOUT)
+    .await
+    .expect("node2 pollable callback dial should connect promptly");
+}

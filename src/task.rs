@@ -76,6 +76,14 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+const MAX_POLLABLE_BURST: usize = 64;
+
+enum SwarmPoll {
+    Done,
+    Progressed,
+    Idle,
+}
+
 #[cfg(feature = "rendezvous")]
 type RendezvousDiscoverResponse =
     ConnexaResult<(libp2p::rendezvous::Cookie, Vec<(PeerId, Vec<Multiaddr>)>)>;
@@ -628,6 +636,28 @@ where
             }
         }
     }
+    fn poll_swarm(&mut self, cx: &mut Context<'_>) -> SwarmPoll
+    where
+        X: Unpin,
+    {
+        let mut progressed = false;
+        loop {
+            match self.swarm.poll_next_unpin(cx) {
+                Poll::Ready(Some(event)) => {
+                    progressed = true;
+                    self.process_swarm_event(event);
+                }
+                Poll::Ready(None) => return SwarmPoll::Done,
+                Poll::Pending => {
+                    return if progressed {
+                        SwarmPoll::Progressed
+                    } else {
+                        SwarmPoll::Idle
+                    };
+                }
+            }
+        }
+    }
 }
 
 impl<X, C: NetworkBehaviour, S, T, K> Future for ConnexaTask<X, C, S, T, K>
@@ -678,20 +708,35 @@ where
 
         // Note: could probably poll in burst instead so we could continue making progress in this future
         //       while reducing long activities
-        loop {
-            match self.swarm.poll_next_unpin(cx) {
-                Poll::Ready(Some(event)) => self.process_swarm_event(event),
-                Poll::Ready(None) => return Poll::Ready(()),
-                Poll::Pending => break,
-            }
+        if matches!(self.poll_swarm(cx), SwarmPoll::Done) {
+            return Poll::Ready(());
         }
 
+        let mut pollable_hit_limit = false;
         {
             let this = &mut *self;
             if let Some(swarm) = this.swarm.as_mut() {
-                let _ =
-                    (this.custom_pollable_callback)(cx, swarm, &this.keychain, &mut this.context);
+                let mut count = 0;
+                while (this.custom_pollable_callback)(cx, swarm, &this.keychain, &mut this.context)
+                    .is_ready()
+                {
+                    count += 1;
+                    if count >= MAX_POLLABLE_BURST {
+                        pollable_hit_limit = true;
+                        break;
+                    }
+                }
             }
+        }
+
+        match self.poll_swarm(cx) {
+            SwarmPoll::Done => return Poll::Ready(()),
+            SwarmPoll::Progressed => cx.waker().wake_by_ref(),
+            SwarmPoll::Idle => {}
+        }
+
+        if pollable_hit_limit {
+            cx.waker().wake_by_ref();
         }
 
         while let Poll::Ready(Some(())) = self.peerstore_ops.poll_next_unpin(cx) {}
