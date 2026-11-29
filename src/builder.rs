@@ -46,6 +46,8 @@ use std::fmt::Debug;
 use std::task::{Context, Poll};
 // Since this used for quic duration, we will feature gate it to satisfy lint
 use crate::behaviour::peer_store::store::Store;
+use crate::behaviour::peer_store::store::memory::MemoryStore;
+use std::any::Any;
 #[cfg(feature = "quic")]
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
@@ -72,8 +74,13 @@ type WebRtcCertFn = Box<dyn FnOnce(&Keypair) -> std::io::Result<String>>;
 #[cfg(not(target_arch = "wasm32"))]
 type WebSocketCertFn = Box<dyn FnOnce(&Keypair) -> std::io::Result<(Vec<String>, String)>>;
 
-pub struct ConnexaBuilder<B, Ctx, Cmd, S, K = MemoryKeystore>
-where
+pub struct ConnexaBuilder<
+    B = behaviour::dummy::Behaviour,
+    Ctx = (),
+    Cmd = (),
+    S = MemoryStore,
+    K = MemoryKeystore,
+> where
     B: NetworkBehaviour,
     S: Store,
     K: Keystore,
@@ -83,11 +90,11 @@ where
     context: Ctx,
     custom_behaviour: Option<CustomBehaviourFn<B>>,
     file_descriptor_limits: Option<FileDescLimit>,
-    custom_task_callback: TTaskCallback<B, Ctx, Cmd, S, K>,
-    custom_event_callback: TEventCallback<B, Ctx, S, K>,
-    swarm_event_callback: TSwarmEventCallback<B, Ctx, S, K>,
-    preload_callback: TPreloadCallback<B, Ctx, S, K>,
-    custom_pollable_callback: TPollableCallback<B, Ctx, S, K>,
+    custom_task_callback: Option<TTaskCallback<B, Ctx, Cmd, S, K>>,
+    custom_event_callback: Option<TEventCallback<B, Ctx, S, K>>,
+    swarm_event_callback: Option<TSwarmEventCallback<B, Ctx, S, K>>,
+    preload_callback: Option<TPreloadCallback<B, Ctx, S, K>>,
+    custom_pollable_callback: Option<TPollableCallback<B, Ctx, S, K>>,
     config: Config<S>,
     swarm_config: Box<dyn FnOnce(libp2p::swarm::Config) -> libp2p::swarm::Config>,
     transport_config: TransportConfig,
@@ -99,6 +106,20 @@ where
     #[cfg(not(target_arch = "wasm32"))]
     websocket_cert: Option<WebSocketCertFn>,
     protocols: Protocols,
+}
+
+fn preserve_callback<Old: 'static, New: 'static>(cb: Option<Old>, name: &str) -> Option<New> {
+    let cb = cb?;
+    match (Box::new(cb) as Box<dyn Any>).downcast::<New>() {
+        Ok(preserved) => Some(*preserved),
+        Err(_) => {
+            tracing::warn!(
+                callback = name,
+                "builder type changed after registering callback, resetting it"
+            );
+            None
+        }
+    }
 }
 
 #[cfg(feature = "gossipsub")]
@@ -138,6 +159,37 @@ pub(crate) struct Config<S: Store> {
     pub deny_list: Vec<PeerId>,
     pub connection_limits: Box<dyn FnOnce(ConnectionLimits) -> ConnectionLimits>,
     pub peer_store: Option<S>,
+}
+
+impl<S: Store> Config<S> {
+    fn with_peer_store<NewS: Store>(self, store: NewS) -> Config<NewS> {
+        Config {
+            #[cfg(feature = "kad")]
+            kademlia_config: self.kademlia_config,
+            #[cfg(feature = "gossipsub")]
+            gossipsub_config: self.gossipsub_config,
+            #[cfg(feature = "floodsub")]
+            floodsub_config: self.floodsub_config,
+            #[cfg(feature = "ping")]
+            ping_config: self.ping_config,
+            #[cfg(feature = "autonat")]
+            autonat_v1_config: self.autonat_v1_config,
+            #[cfg(feature = "autonat")]
+            autonat_v2_client_config: self.autonat_v2_client_config,
+            #[cfg(feature = "relay")]
+            relay_server_config: self.relay_server_config,
+            #[cfg(feature = "relay")]
+            autorelay_config: self.autorelay_config,
+            #[cfg(feature = "identify")]
+            identify_config: self.identify_config,
+            #[cfg(feature = "request-response")]
+            request_response_config: self.request_response_config,
+            allow_list: self.allow_list,
+            deny_list: self.deny_list,
+            connection_limits: self.connection_limits,
+            peer_store: Some(store),
+        }
+    }
 }
 
 impl<S: Store> Default for Config<S> {
@@ -306,11 +358,11 @@ where
             custom_behaviour: None,
             context: Ctx::default(),
             file_descriptor_limits: None,
-            custom_task_callback: Box::new(|_, _, _, _| ()),
-            custom_event_callback: Box::new(|_, _, _, _| ()),
-            swarm_event_callback: Box::new(|_, _, _, _| ()),
-            preload_callback: Box::new(|_, _, _, _| ()),
-            custom_pollable_callback: Box::new(|_, _, _, _| Poll::Pending),
+            custom_task_callback: None,
+            custom_event_callback: None,
+            swarm_event_callback: None,
+            preload_callback: None,
+            custom_pollable_callback: None,
             config: Config::default(),
             protocols: Protocols::default(),
             swarm_config: Box::new(|config| config),
@@ -324,7 +376,18 @@ where
             websocket_cert: None,
         }
     }
+}
 
+impl<B, Ctx, Cmd, S, K> ConnexaBuilder<B, Ctx, Cmd, S, K>
+where
+    B: NetworkBehaviour,
+    B: Send,
+    B::ToSwarm: Debug,
+    Ctx: Unpin + Send + Sync + 'static,
+    Cmd: Send + Sync + 'static,
+    S: Store,
+    K: Keystore,
+{
     /// Configuration for the swarm.
     pub fn set_swarm_config<F>(mut self, f: F) -> Self
     where
@@ -343,12 +406,36 @@ where
     }
 
     /// Set a callback for custom task events.
-    pub fn set_custom_task_callback<F>(mut self, f: F) -> Self
+    pub fn set_custom_task_callback<NewCmd, F>(self, f: F) -> ConnexaBuilder<B, Ctx, NewCmd, S, K>
     where
-        F: Fn(&mut Swarm<behaviour::Behaviour<B, S>>, &Keychain<K>, &mut Ctx, Cmd) + 'static + Send,
+        NewCmd: Send + Sync + 'static,
+        F: Fn(&mut Swarm<behaviour::Behaviour<B, S>>, &Keychain<K>, &mut Ctx, NewCmd)
+            + 'static
+            + Send,
     {
-        self.custom_task_callback = Box::new(f);
-        self
+        ConnexaBuilder {
+            identity: self.identity,
+            keychain: self.keychain,
+            context: self.context,
+            custom_behaviour: self.custom_behaviour,
+            file_descriptor_limits: self.file_descriptor_limits,
+            custom_task_callback: Some(Box::new(f)),
+            custom_event_callback: self.custom_event_callback,
+            swarm_event_callback: self.swarm_event_callback,
+            preload_callback: self.preload_callback,
+            custom_pollable_callback: self.custom_pollable_callback,
+            config: self.config,
+            swarm_config: self.swarm_config,
+            transport_config: self.transport_config,
+            custom_transport: self.custom_transport,
+            #[cfg(feature = "webrtc")]
+            #[cfg(not(target_arch = "wasm32"))]
+            webrtc_cert: self.webrtc_cert,
+            #[cfg(feature = "websocket")]
+            #[cfg(not(target_arch = "wasm32"))]
+            websocket_cert: self.websocket_cert,
+            protocols: self.protocols,
+        }
     }
 
     /// Handles events from the custom behaviour.
@@ -358,13 +445,17 @@ where
             + 'static
             + Send,
     {
-        self.custom_event_callback = Box::new(f);
+        self.custom_event_callback = Some(Box::new(f));
         self
     }
 
-    /// Sets a custom callback for handling polling operations
-    /// Note that regardless of if the Fn returns Poll::Ready or Poll::Pending that
-    /// it would be no-op since this is just to process futures or streams that may be held in context
+    /// Sets a custom callback for polling futures or streams held in context.
+    ///
+    /// Returning `Poll::Ready(())` indicates the callback made progress and should be polled again
+    /// (up to a per-tick burst limit, after which the task is re-scheduled). Returning
+    /// `Poll::Pending` indicates there is no more immediate work to do until a registered waker
+    /// fires. Any mutations made to the `Swarm` during the callback are driven immediately before
+    /// the task yields.
     pub fn set_pollable_callback<F>(mut self, f: F) -> Self
     where
         F: Fn(
@@ -376,7 +467,7 @@ where
             + Send
             + 'static,
     {
-        self.custom_pollable_callback = Box::new(f);
+        self.custom_pollable_callback = Some(Box::new(f));
         self
     }
 
@@ -392,7 +483,7 @@ where
             + 'static
             + Send,
     {
-        self.swarm_event_callback = Box::new(f);
+        self.swarm_event_callback = Some(Box::new(f));
         self
     }
 
@@ -405,20 +496,98 @@ where
             + 'static
             + Send,
     {
-        self.preload_callback = Box::new(f);
+        self.preload_callback = Some(Box::new(f));
         self
     }
 
-    /// Set the context that will be used for a custom state
-    pub fn set_context(mut self, context: Ctx) -> Self {
-        self.context = context;
-        self
+    /// Set the context that will be used for custom state.
+    ///
+    /// Call this before registering callbacks if changing the context type, since callbacks tied
+    /// to a different context type cannot be preserved across the transition.
+    pub fn set_context<NewCtx>(self, context: NewCtx) -> ConnexaBuilder<B, NewCtx, Cmd, S, K>
+    where
+        NewCtx: Unpin + Send + Sync + 'static,
+    {
+        ConnexaBuilder {
+            identity: self.identity,
+            keychain: self.keychain,
+            context,
+            custom_behaviour: self.custom_behaviour,
+            file_descriptor_limits: self.file_descriptor_limits,
+            custom_task_callback: preserve_callback(
+                self.custom_task_callback,
+                "custom_task_callback",
+            ),
+            custom_event_callback: preserve_callback(
+                self.custom_event_callback,
+                "custom_event_callback",
+            ),
+            swarm_event_callback: preserve_callback(
+                self.swarm_event_callback,
+                "swarm_event_callback",
+            ),
+            preload_callback: preserve_callback(self.preload_callback, "preload_callback"),
+            custom_pollable_callback: preserve_callback(
+                self.custom_pollable_callback,
+                "custom_pollable_callback",
+            ),
+            config: self.config,
+            swarm_config: self.swarm_config,
+            transport_config: self.transport_config,
+            custom_transport: self.custom_transport,
+            #[cfg(feature = "webrtc")]
+            #[cfg(not(target_arch = "wasm32"))]
+            webrtc_cert: self.webrtc_cert,
+            #[cfg(feature = "websocket")]
+            #[cfg(not(target_arch = "wasm32"))]
+            websocket_cert: self.websocket_cert,
+            protocols: self.protocols,
+        }
     }
 
-    /// Set a keychain
-    pub fn set_keychain(mut self, keychain: Keychain<K>) -> Self {
-        self.keychain = keychain;
-        self
+    /// Set a keychain.
+    ///
+    /// Call this before registering callbacks if changing the keystore backnd type, since
+    /// callbacks tied to a different keystore type cannot be preserved across the transition.
+    pub fn set_keychain<NewK>(self, keychain: Keychain<NewK>) -> ConnexaBuilder<B, Ctx, Cmd, S, NewK>
+    where
+        NewK: Keystore,
+    {
+        ConnexaBuilder {
+            identity: self.identity,
+            keychain,
+            context: self.context,
+            custom_behaviour: self.custom_behaviour,
+            file_descriptor_limits: self.file_descriptor_limits,
+            custom_task_callback: preserve_callback(
+                self.custom_task_callback,
+                "custom_task_callback",
+            ),
+            custom_event_callback: preserve_callback(
+                self.custom_event_callback,
+                "custom_event_callback",
+            ),
+            swarm_event_callback: preserve_callback(
+                self.swarm_event_callback,
+                "swarm_event_callback",
+            ),
+            preload_callback: preserve_callback(self.preload_callback, "preload_callback"),
+            custom_pollable_callback: preserve_callback(
+                self.custom_pollable_callback,
+                "custom_pollable_callback",
+            ),
+            config: self.config,
+            swarm_config: self.swarm_config,
+            transport_config: self.transport_config,
+            custom_transport: self.custom_transport,
+            #[cfg(feature = "webrtc")]
+            #[cfg(not(target_arch = "wasm32"))]
+            webrtc_cert: self.webrtc_cert,
+            #[cfg(feature = "websocket")]
+            #[cfg(not(target_arch = "wasm32"))]
+            websocket_cert: self.websocket_cert,
+            protocols: self.protocols,
+        }
     }
 
     /// Enables kademlia
@@ -439,18 +608,62 @@ where
     }
 
     /// Enables peer store
-    pub fn with_peer_store(self) -> Self
+    pub fn with_peer_store(mut self) -> Self
     where
         S: Default,
     {
-        self.with_peer_store_with_store(S::default())
+        self.protocols.peer_store = true;
+        self.config.peer_store = Some(S::default());
+        self
     }
 
-    /// Enables peer store
-    pub fn with_peer_store_with_store(mut self, store: S) -> Self {
+    /// Enables peer store with a custom store backend.
+    ///
+    /// Call this before registering callbacks if changing the store type, since callbacks tied to
+    /// a different store type cannot be preserved across the transition.
+    pub fn with_peer_store_with_store<NewS>(
+        mut self,
+        store: NewS,
+    ) -> ConnexaBuilder<B, Ctx, Cmd, NewS, K>
+    where
+        NewS: Store,
+    {
         self.protocols.peer_store = true;
-        self.config.peer_store = Some(store);
-        self
+        ConnexaBuilder {
+            identity: self.identity,
+            keychain: self.keychain,
+            context: self.context,
+            custom_behaviour: self.custom_behaviour,
+            file_descriptor_limits: self.file_descriptor_limits,
+            custom_task_callback: preserve_callback(
+                self.custom_task_callback,
+                "custom_task_callback",
+            ),
+            custom_event_callback: preserve_callback(
+                self.custom_event_callback,
+                "custom_event_callback",
+            ),
+            swarm_event_callback: preserve_callback(
+                self.swarm_event_callback,
+                "swarm_event_callback",
+            ),
+            preload_callback: preserve_callback(self.preload_callback, "preload_callback"),
+            custom_pollable_callback: preserve_callback(
+                self.custom_pollable_callback,
+                "custom_pollable_callback",
+            ),
+            config: self.config.with_peer_store(store),
+            swarm_config: self.swarm_config,
+            transport_config: self.transport_config,
+            custom_transport: self.custom_transport,
+            #[cfg(feature = "webrtc")]
+            #[cfg(not(target_arch = "wasm32"))]
+            webrtc_cert: self.webrtc_cert,
+            #[cfg(feature = "websocket")]
+            #[cfg(not(target_arch = "wasm32"))]
+            websocket_cert: self.websocket_cert,
+            protocols: self.protocols,
+        }
     }
 
     /// Enable mdns
@@ -712,31 +925,69 @@ where
         self
     }
 
-    /// Set a custom behaviour
-    /// Note that if you want to communicate or interact with the behaviour, you would need to set a callback via
-    /// `custom_event_callback` and `custom_task_callback`.
-    pub fn with_custom_behaviour<F>(mut self, f: F) -> Self
+    /// Set a custom behaviour.
+    ///
+    /// Call this before registering callbacks if changing the behaviour type, since callbacks tied
+    /// to a different behaviour type cannot be preserved across the transition.
+    pub fn with_custom_behaviour<NewB, F>(self, f: F) -> ConnexaBuilder<NewB, Ctx, Cmd, S, K>
     where
-        F: FnOnce(&Keypair) -> std::io::Result<B>,
-        F: 'static,
+        NewB: NetworkBehaviour + Send,
+        NewB::ToSwarm: Debug,
+        F: FnOnce(&Keypair) -> std::io::Result<NewB> + 'static,
     {
-        self.custom_behaviour = Some(Box::new(move |keypair| f(keypair).map_err(Error::from)));
-        self
+        ConnexaBuilder {
+            identity: self.identity,
+            keychain: self.keychain,
+            context: self.context,
+            custom_behaviour: Some(Box::new(move |keypair| f(keypair).map_err(Error::from))),
+            file_descriptor_limits: self.file_descriptor_limits,
+            custom_task_callback: preserve_callback(
+                self.custom_task_callback,
+                "custom_task_callback",
+            ),
+            custom_event_callback: preserve_callback(
+                self.custom_event_callback,
+                "custom_event_callback",
+            ),
+            swarm_event_callback: preserve_callback(
+                self.swarm_event_callback,
+                "swarm_event_callback",
+            ),
+            preload_callback: preserve_callback(self.preload_callback, "preload_callback"),
+            custom_pollable_callback: preserve_callback(
+                self.custom_pollable_callback,
+                "custom_pollable_callback",
+            ),
+            config: self.config,
+            swarm_config: self.swarm_config,
+            transport_config: self.transport_config,
+            custom_transport: self.custom_transport,
+            #[cfg(feature = "webrtc")]
+            #[cfg(not(target_arch = "wasm32"))]
+            webrtc_cert: self.webrtc_cert,
+            #[cfg(feature = "websocket")]
+            #[cfg(not(target_arch = "wasm32"))]
+            websocket_cert: self.websocket_cert,
+            protocols: self.protocols,
+        }
     }
 
-    /// Set a custom behaviour with context
-    /// Note that if you want to communicate or interact with the behaviour that you would need to set a callback via
-    /// `custom_event_callback` and `custom_task_callback`.
-    pub fn with_custom_behaviour_with_context<F, IC>(mut self, context: IC, f: F) -> Self
+    /// Set a custom behaviour with an initialization context.
+    ///
+    /// Call this before registering callbacks if changing the behaviour type, since callbacks tied
+    /// to a different behaviour type cannot be preserved across the transition.
+    pub fn with_custom_behaviour_with_context<NewB, F, IC>(
+        self,
+        context: IC,
+        f: F,
+    ) -> ConnexaBuilder<NewB, Ctx, Cmd, S, K>
     where
-        F: FnOnce(&Keypair, IC) -> std::io::Result<B>,
-        F: 'static,
+        NewB: NetworkBehaviour + Send,
+        NewB::ToSwarm: Debug,
+        F: FnOnce(&Keypair, IC) -> std::io::Result<NewB> + 'static,
         IC: 'static,
     {
-        self.custom_behaviour = Some(Box::new(move |keypair| {
-            f(keypair, context).map_err(Error::from)
-        }));
-        self
+        self.with_custom_behaviour(move |keypair| f(keypair, context))
     }
 
     /// Enables quic transport
@@ -927,7 +1178,7 @@ where
         let ConnexaBuilder {
             identity,
             keychain,
-            mut context,
+            context,
             custom_behaviour,
             file_descriptor_limits,
             custom_task_callback,
@@ -1034,27 +1285,35 @@ where
 
         let swarm = Swarm::new(transport, behaviour, peer_id, swarm_config);
 
-        let mut connexa_task = ConnexaTask::new(swarm, keychain.clone());
+        let mut connexa_task = ConnexaTask::with_context(swarm, keychain.clone(), context);
 
-        let swarm = connexa_task.swarm.as_mut().expect("valid swarm");
-        preload_callback(&keypair, swarm, &keychain, &mut context);
+        if let Some(preload_callback) = preload_callback {
+            let swarm = connexa_task.swarm.as_mut().expect("valid swarm");
+            preload_callback(&keypair, swarm, &keychain, &mut connexa_task.context);
+        }
 
         let to_task = async_rt::task::spawn_coroutine_with_receiver_and_context(
             (
-                context,
                 custom_task_callback,
                 custom_event_callback,
                 swarm_event_callback,
                 custom_pollable_callback,
                 connexa_task,
             ),
-            |(context, tcb, ecb, scb, pcb, mut ctx), rx| async move {
-                ctx.set_context(context);
-                ctx.set_task_callback(tcb);
-                ctx.set_event_callback(ecb);
+            |(tcb, ecb, scb, pcb, mut ctx), rx| async move {
+                if let Some(tcb) = tcb {
+                    ctx.set_task_callback(tcb);
+                }
+                if let Some(ecb) = ecb {
+                    ctx.set_event_callback(ecb);
+                }
                 ctx.set_command_receiver(rx);
-                ctx.set_swarm_event_callback(scb);
-                ctx.set_pollable_callback(pcb);
+                if let Some(scb) = scb {
+                    ctx.set_swarm_event_callback(scb);
+                }
+                if let Some(pcb) = pcb {
+                    ctx.set_pollable_callback(pcb);
+                }
 
                 ctx.await
             },

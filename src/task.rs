@@ -187,10 +187,26 @@ where
     S: Store,
 {
     pub fn new(swarm: Swarm<behaviour::Behaviour<C, S>>, keychain: Keychain<K>) -> Self {
+        Self::with_context(swarm, keychain, X::default())
+    }
+}
+
+impl<X, C: NetworkBehaviour, S, T, K> ConnexaTask<X, C, S, T, K>
+where
+    X: Send + 'static,
+    C: Send,
+    C::ToSwarm: Debug,
+    S: Store,
+{
+    pub fn with_context(
+        swarm: Swarm<behaviour::Behaviour<C, S>>,
+        keychain: Keychain<K>,
+        context: X,
+    ) -> Self {
         let duration = Duration::from_secs(10);
         Self {
             swarm: Optional::new(swarm),
-            context: X::default(),
+            context,
             command_receiver: Optional::default(),
             custom_event_callback: Box::new(|_, _, _, _| ()),
             custom_task_callback: Box::new(|_, _, _, _| ()),
@@ -662,7 +678,7 @@ where
 
 impl<X, C: NetworkBehaviour, S, T, K> Future for ConnexaTask<X, C, S, T, K>
 where
-    X: Default + Unpin + Send + 'static,
+    X: Unpin + Send + 'static,
     C: Send,
     C::ToSwarm: Debug,
     T: 'static,

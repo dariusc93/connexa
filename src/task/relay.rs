@@ -16,7 +16,7 @@ pub const RELAY_NAMESPACE: &[u8] = b"/libp2p/relay";
 
 impl<X, C: NetworkBehaviour, S, T, K> ConnexaTask<X, C, S, T, K>
 where
-    X: Default + Send + 'static,
+    X: Send + 'static,
     C: Send,
     C::ToSwarm: Debug,
     S: Store,
@@ -198,7 +198,7 @@ where
 #[cfg(not(target_arch = "wasm32"))]
 impl<X, C: NetworkBehaviour, S, T, K> ConnexaTask<X, C, S, T, K>
 where
-    X: Default + Send + 'static,
+    X: Send + 'static,
     C: Send,
     C::ToSwarm: Debug,
     S: Store,

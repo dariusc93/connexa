@@ -486,29 +486,23 @@ async fn test_external_addresses_add_remove() {
 #[cfg_attr(not(target_arch = "wasm32"), tokio::test)]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 async fn test_pollable_callback_handles_ready_and_burst_reschedule() {
-    use connexa::builder::ConnexaBuilder;
+    use connexa::prelude::DefaultConnexaBuilder;
     use futures::channel::mpsc;
     use std::task::Poll;
 
-    #[derive(Default)]
     struct PollCtx {
         rx: Option<mpsc::UnboundedReceiver<usize>>,
-        tx: Option<mpsc::UnboundedSender<usize>>,
+        tx: mpsc::UnboundedSender<usize>,
     }
 
     let (in_tx, in_rx) = mpsc::unbounded();
     let (out_tx, mut out_rx) = mpsc::unbounded();
 
-    let _node = ConnexaBuilder::<
-        connexa::behaviour::dummy::Behaviour,
-        PollCtx,
-        (),
-        connexa::behaviour::peer_store::store::memory::MemoryStore,
-    >::new_identity()
+    let _node = DefaultConnexaBuilder::new_identity()
         .enable_memory_transport()
         .set_context(PollCtx {
             rx: Some(in_rx),
-            tx: Some(out_tx),
+            tx: out_tx,
         })
         .set_pollable_callback(|cx, _swarm, _keychain, ctx| {
             let Some(rx) = ctx.rx.as_mut() else {
@@ -516,9 +510,7 @@ async fn test_pollable_callback_handles_ready_and_burst_reschedule() {
             };
             match rx.poll_next_unpin(cx) {
                 Poll::Ready(Some(value)) => {
-                    if let Some(tx) = ctx.tx.as_ref() {
-                        let _ = tx.unbounded_send(value);
-                    }
+                    let _ = ctx.tx.unbounded_send(value);
                     Poll::Ready(())
                 }
                 Poll::Ready(None) => {
@@ -555,12 +547,11 @@ async fn test_pollable_callback_handles_ready_and_burst_reschedule() {
 #[cfg_attr(not(target_arch = "wasm32"), tokio::test)]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 async fn test_pollable_callback_drives_swarm_immediately() {
-    use connexa::builder::ConnexaBuilder;
+    use connexa::prelude::DefaultConnexaBuilder;
     use futures::FutureExt;
     use futures::channel::oneshot;
     use std::task::Poll;
 
-    #[derive(Default)]
     struct DialCtx {
         dial_rx: Option<oneshot::Receiver<Multiaddr>>,
     }
@@ -571,12 +562,7 @@ async fn test_pollable_callback_drives_swarm_immediately() {
 
     let (dial_tx, dial_rx) = oneshot::channel();
 
-    let node2 = ConnexaBuilder::<
-        connexa::behaviour::dummy::Behaviour,
-        DialCtx,
-        (),
-        connexa::behaviour::peer_store::store::memory::MemoryStore,
-    >::new_identity()
+    let node2 = DefaultConnexaBuilder::new_identity()
         .enable_memory_transport()
         .set_context(DialCtx {
             dial_rx: Some(dial_rx),
@@ -613,4 +599,69 @@ async fn test_pollable_callback_drives_swarm_immediately() {
     .timeout(common::DEFAULT_TIMEOUT)
     .await
     .expect("node2 pollable callback dial should connect promptly");
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), tokio::test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+async fn test_builder_type_transitions() {
+    use connexa::keystore::{
+        EncryptedEntry, Error as KeystoreError, KeyMetadata, Keychain, Keystore, generate_key,
+        store::memory::MemoryKeystore,
+    };
+    use connexa::prelude::DefaultConnexaBuilder;
+    use futures::channel::oneshot;
+
+    struct CustomKeystore(MemoryKeystore);
+
+    impl Keystore for CustomKeystore {
+        async fn put(&self, entry: EncryptedEntry) -> Result<(), KeystoreError> {
+            self.0.put(entry).await
+        }
+        async fn put_many(&self, entries: Vec<EncryptedEntry>) -> Result<(), KeystoreError> {
+            self.0.put_many(entries).await
+        }
+        async fn get(&self, label: &str) -> Result<Option<EncryptedEntry>, KeystoreError> {
+            self.0.get(label).await
+        }
+        async fn list(&self) -> Result<Vec<KeyMetadata>, KeystoreError> {
+            self.0.list().await
+        }
+        async fn remove(&self, label: &str) -> Result<bool, KeystoreError> {
+            self.0.remove(label).await
+        }
+    }
+
+    struct CounterCtx {
+        count: usize,
+    }
+
+    enum CustomCmd {
+        Increment(oneshot::Sender<usize>),
+    }
+
+    // Transition B, Ctx, Cmd, S, and K starting from DefaultConnexaBuilder with no turbofish
+    let keychain = Keychain::new_with_store(generate_key(), CustomKeystore(MemoryKeystore::default()));
+    let node = DefaultConnexaBuilder::new_identity()
+        .enable_memory_transport()
+        .with_custom_behaviour(|_| Ok(libp2p::swarm::dummy::Behaviour))
+        .set_context(CounterCtx { count: 10 })
+        .with_peer_store_with_store(())
+        .set_keychain(keychain)
+        .set_custom_task_callback(|_swarm, keychain, ctx, cmd| match cmd {
+            CustomCmd::Increment(resp) => {
+                assert!(!keychain.is_disabled());
+                ctx.count += 1;
+                let _ = resp.send(ctx.count);
+            }
+        })
+        .build()
+        .await
+        .unwrap();
+
+    let (tx, rx) = oneshot::channel();
+    node.send_custom_event(CustomCmd::Increment(tx))
+        .await
+        .unwrap();
+    assert_eq!(rx.await.unwrap(), 11);
+    assert!(!node.keychain().is_disabled());
 }

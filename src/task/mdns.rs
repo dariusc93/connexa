@@ -7,7 +7,7 @@ use libp2p::swarm::NetworkBehaviour;
 
 impl<X, C: NetworkBehaviour, S, T, K> ConnexaTask<X, C, S, T, K>
 where
-    X: Default + Send + 'static,
+    X: Send + 'static,
     C: Send,
     C::ToSwarm: Debug,
     S: Store,
