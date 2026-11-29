@@ -234,3 +234,40 @@ async fn test_dht_get_non_existent_key() {
 
     stream.next().await.unwrap().unwrap_err();
 }
+
+#[cfg_attr(not(target_arch = "wasm32"), tokio::test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+async fn test_dht_custom_memory_store_config() {
+    use connexa::error::{Error, dht::Error as DhtError};
+    use connexa::prelude::dht::store::Error as StoreError;
+
+    let (node1, node1_peer_id, node1_addr) = common::spawn_connexa_with_config(|builder| {
+        builder.with_kademlia_store_config(|mut store| {
+            store.max_value_bytes = 5;
+            store
+        })
+    })
+    .await;
+    let (node2, node2_peer_id, node2_addr) =
+        common::spawn_connexa_with_config(|builder| builder.with_kademlia()).await;
+
+    node1.dht().set_mode(Some(Mode::Server)).await.unwrap();
+    node2.dht().set_mode(Some(Mode::Server)).await.unwrap();
+    node1.dht().add_address(node2_peer_id, node2_addr.clone()).await.unwrap();
+    node2.dht().add_address(node1_peer_id, node1_addr).await.unwrap();
+    node1.swarm().dial(node2_addr).await.unwrap();
+
+    // Values under max_value_bytes succeed while larger ones fail with ValueTooLarge
+    node1
+        .dht()
+        .put("small", "1234", Quorum::One)
+        .await
+        .unwrap();
+    assert!(matches!(
+        node1
+            .dht()
+            .put("too-large", "12345678", Quorum::One)
+            .await,
+        Err(Error::Dht(DhtError::Store(StoreError::ValueTooLarge)))
+    ));
+}

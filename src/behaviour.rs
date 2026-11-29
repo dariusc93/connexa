@@ -147,12 +147,13 @@ where
         let kademlia: Toggle<Kademlia<MemoryStore>> = match protocols.kad {
             true => {
                 let (protocol, config_fn) = config.kademlia_config;
+                let store_config = (config.kademlia_store_config)(Default::default());
                 let protocol = libp2p::StreamProtocol::try_from_owned(protocol)
                     .map_err(std::io::Error::other)?;
                 let config = config_fn(libp2p::kad::Config::new(protocol));
                 Toggle::from(Some(Kademlia::with_config(
                     peer_id,
-                    MemoryStore::with_config(peer_id, Default::default()),
+                    MemoryStore::with_config(peer_id, store_config),
                     config,
                 )))
             }

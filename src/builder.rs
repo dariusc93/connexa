@@ -35,7 +35,7 @@ use libp2p::floodsub::Config as FloodsubConfig;
 use libp2p::identify::Config as IdentifyConfig;
 use libp2p::identity::Keypair;
 #[cfg(feature = "kad")]
-use libp2p::kad::Config as KadConfig;
+use libp2p::kad::{Config as KadConfig, store::MemoryStoreConfig as KadMemoryStoreConfig};
 #[cfg(feature = "ping")]
 use libp2p::ping::Config as PingConfig;
 #[cfg(feature = "pnet")]
@@ -242,6 +242,8 @@ type GossipsubConfigFn = Box<
 pub(crate) struct Config<S: Store> {
     #[cfg(feature = "kad")]
     pub kademlia_config: (String, Box<dyn FnOnce(KadConfig) -> KadConfig>),
+    #[cfg(feature = "kad")]
+    pub kademlia_store_config: Box<dyn FnOnce(KadMemoryStoreConfig) -> KadMemoryStoreConfig>,
     #[cfg(feature = "gossipsub")]
     pub gossipsub_config: GossipsubConfigFn,
     #[cfg(feature = "floodsub")]
@@ -272,6 +274,8 @@ impl<S: Store> Config<S> {
         Config {
             #[cfg(feature = "kad")]
             kademlia_config: self.kademlia_config,
+            #[cfg(feature = "kad")]
+            kademlia_store_config: self.kademlia_store_config,
             #[cfg(feature = "gossipsub")]
             gossipsub_config: self.gossipsub_config,
             #[cfg(feature = "floodsub")]
@@ -303,6 +307,8 @@ impl<S: Store> Default for Config<S> {
         Self {
             #[cfg(feature = "kad")]
             kademlia_config: ("/ipfs/kad/1.0.0".to_string(), Box::new(|config| config)),
+            #[cfg(feature = "kad")]
+            kademlia_store_config: Box::new(|config| config),
             #[cfg(feature = "gossipsub")]
             gossipsub_config: Box::new(|keypair, config| {
                 (
@@ -750,6 +756,17 @@ where
     {
         self.protocols.kad = true;
         self.config.kademlia_config = (protocol.into(), Box::new(f));
+        self
+    }
+
+    /// Enables kademlia with custom memory store configuration
+    #[cfg(feature = "kad")]
+    pub fn with_kademlia_store_config<F>(mut self, f: F) -> Self
+    where
+        F: FnOnce(KadMemoryStoreConfig) -> KadMemoryStoreConfig + 'static,
+    {
+        self.protocols.kad = true;
+        self.config.kademlia_store_config = Box::new(f);
         self
     }
 
