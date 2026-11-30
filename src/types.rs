@@ -12,6 +12,8 @@ use libp2p::core::ConnectedPoint;
 #[cfg(feature = "gossipsub")]
 use libp2p::gossipsub::{MessageAcceptance, MessageId};
 #[cfg(feature = "kad")]
+use crate::behaviour::kad_store::WriteBehindFlushHandle;
+#[cfg(feature = "kad")]
 use libp2p::kad::{Mode, PeerInfo, PeerRecord, ProviderRecord, Quorum, Record, RecordKey};
 #[cfg(feature = "rendezvous")]
 use libp2p::rendezvous::Cookie;
@@ -447,6 +449,9 @@ pub enum DHTCommand {
     Listener {
         key: Option<RecordKey>,
         resp: oneshot::Sender<ConnexaResult<mpsc::Receiver<DHTEvent>>>,
+    },
+    FlushStore {
+        resp: oneshot::Sender<ConnexaResult<Option<WriteBehindFlushHandle>>>,
     },
 }
 

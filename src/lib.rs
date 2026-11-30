@@ -82,6 +82,11 @@ pub mod prelude {
 
     #[cfg(feature = "kad")]
     pub mod dht {
+        pub use crate::behaviour::kad_store::{
+            KadProvidedIter, KadRecordsIter, KadStore, PersistedProviderRecord, PersistedRecord,
+            PersistedStoreSnapshot, RecordPersistence, RecordStoreMutation, WriteBehindConfig,
+            WriteBehindFlushHandle, WriteBehindFlusher, WriteBehindStore,
+        };
         pub use crate::handle::dht::{ToOptionalRecordKey, ToRecordKey};
         pub use libp2p::kad::*;
     }

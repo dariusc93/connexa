@@ -309,6 +309,16 @@ where
 
                 let _ = resp.send(Ok(()));
             }
+            DHTCommand::FlushStore { resp } => {
+                let Some(kad) = swarm.behaviour_mut().kademlia.as_mut() else {
+                    let _ = resp.send(Err(Error::Disabled {
+                        protocol: Protocol::Kademlia,
+                    }));
+                    return;
+                };
+
+                let _ = resp.send(Ok(kad.store_mut().flush_handle()));
+            }
         }
     }
 

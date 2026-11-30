@@ -6,6 +6,8 @@
 pub mod autorelay;
 pub mod behaviour_map;
 pub mod dummy;
+#[cfg(feature = "kad")]
+pub mod kad_store;
 pub mod peer_store;
 #[cfg(feature = "request-response")]
 pub mod request_response;
@@ -22,9 +24,9 @@ use libp2p::dcutr::Behaviour as Dcutr;
 #[cfg(feature = "identify")]
 use libp2p::identify::Behaviour as Identify;
 #[cfg(feature = "kad")]
-use libp2p::kad::Behaviour as Kademlia;
+use kad_store::KadStore;
 #[cfg(feature = "kad")]
-use libp2p::kad::store::MemoryStore;
+use libp2p::kad::Behaviour as Kademlia;
 #[cfg(feature = "mdns")]
 #[cfg(not(target_arch = "wasm32"))]
 use libp2p::mdns::tokio::Behaviour as Mdns;
@@ -84,7 +86,7 @@ where
     #[cfg(feature = "mdns")]
     pub mdns: Toggle<Mdns>,
     #[cfg(feature = "kad")]
-    pub kademlia: Toggle<Kademlia<MemoryStore>>,
+    pub kademlia: Toggle<Kademlia<KadStore>>,
 
     #[cfg(feature = "identify")]
     pub identify: Toggle<Identify>,
@@ -144,18 +146,17 @@ where
             .into();
 
         #[cfg(feature = "kad")]
-        let kademlia: Toggle<Kademlia<MemoryStore>> = match protocols.kad {
+        let kademlia: Toggle<Kademlia<KadStore>> = match protocols.kad {
             true => {
                 let (protocol, config_fn) = config.kademlia_config;
-                let store_config = (config.kademlia_store_config)(Default::default());
+                let store = config.kademlia_store.unwrap_or_else(|| {
+                    let store_config = (config.kademlia_store_config)(Default::default());
+                    KadStore::memory(peer_id, store_config)
+                });
                 let protocol = libp2p::StreamProtocol::try_from_owned(protocol)
                     .map_err(std::io::Error::other)?;
                 let config = config_fn(libp2p::kad::Config::new(protocol));
-                Toggle::from(Some(Kademlia::with_config(
-                    peer_id,
-                    MemoryStore::with_config(peer_id, store_config),
-                    config,
-                )))
+                Toggle::from(Some(Kademlia::with_config(peer_id, store, config)))
             }
             false => Toggle::from(None),
         };

@@ -200,6 +200,23 @@ where
             .send_result_request(|resp| DHTCommand::RemovePeer { peer_id, resp })
             .await
     }
+
+    /// Flushes any pending write-behind Kademlia record mutations to persistent storage.
+    ///
+    /// Note that this is no-op when Kademlia is backed by an in-memory or custom store without
+    /// write-behind persistence.
+    pub async fn flush_store(&self) -> ConnexaResult<()> {
+        let handle = self
+            .connexa
+            .send_result_request(|resp| DHTCommand::FlushStore { resp })
+            .await?;
+
+        if let Some(handle) = handle {
+            handle.flush().await?;
+        }
+
+        Ok(())
+    }
 }
 
 pub trait ToRecordKey {

@@ -4,6 +4,10 @@ pub(crate) mod transport;
 #[cfg(all(feature = "dns", target_arch = "wasm32"))]
 pub(crate) mod dns_websys;
 
+#[cfg(feature = "kad")]
+use crate::behaviour::kad_store::{
+    KadStore, RecordPersistence, WriteBehindConfig, WriteBehindStore,
+};
 #[cfg(feature = "request-response")]
 use crate::behaviour::request_response::RequestResponseConfig;
 #[cfg(feature = "dns")]
@@ -25,6 +29,8 @@ use crate::{
     behaviour,
 };
 use executor::ConnexaExecutor;
+#[cfg(feature = "kad")]
+use futures::future::BoxFuture;
 #[cfg(feature = "autonat")]
 use libp2p::autonat::v1::Config as AutonatV1Config;
 #[cfg(feature = "autonat")]
@@ -35,7 +41,10 @@ use libp2p::floodsub::Config as FloodsubConfig;
 use libp2p::identify::Config as IdentifyConfig;
 use libp2p::identity::Keypair;
 #[cfg(feature = "kad")]
-use libp2p::kad::{Config as KadConfig, store::MemoryStoreConfig as KadMemoryStoreConfig};
+use libp2p::kad::{
+    Config as KadConfig,
+    store::{MemoryStoreConfig as KadMemoryStoreConfig, RecordStore},
+};
 #[cfg(feature = "ping")]
 use libp2p::ping::Config as PingConfig;
 #[cfg(feature = "pnet")]
@@ -239,11 +248,33 @@ type GossipsubConfigFn = Box<
     ),
 >;
 
+#[cfg(feature = "kad")]
+type KadStoreFactory = Box<dyn FnOnce(PeerId) -> KadStore>;
+
+#[cfg(feature = "kad")]
+type KadStoreHydrateFn = Box<
+    dyn FnOnce(
+        PeerId,
+        KadMemoryStoreConfig,
+    ) -> BoxFuture<'static, ConnexaResult<(KadStore, BoxFuture<'static, ()>)>>,
+>;
+
+#[cfg(feature = "kad")]
+pub(crate) enum KadStoreConfig {
+    Memory,
+    Custom(KadStoreFactory),
+    Persistence(KadStoreHydrateFn),
+}
+
 pub(crate) struct Config<S: Store> {
     #[cfg(feature = "kad")]
     pub kademlia_config: (String, Box<dyn FnOnce(KadConfig) -> KadConfig>),
     #[cfg(feature = "kad")]
     pub kademlia_store_config: Box<dyn FnOnce(KadMemoryStoreConfig) -> KadMemoryStoreConfig>,
+    #[cfg(feature = "kad")]
+    pub kademlia_store_factory: KadStoreConfig,
+    #[cfg(feature = "kad")]
+    pub kademlia_store: Option<KadStore>,
     #[cfg(feature = "gossipsub")]
     pub gossipsub_config: GossipsubConfigFn,
     #[cfg(feature = "floodsub")]
@@ -276,6 +307,10 @@ impl<S: Store> Config<S> {
             kademlia_config: self.kademlia_config,
             #[cfg(feature = "kad")]
             kademlia_store_config: self.kademlia_store_config,
+            #[cfg(feature = "kad")]
+            kademlia_store_factory: self.kademlia_store_factory,
+            #[cfg(feature = "kad")]
+            kademlia_store: self.kademlia_store,
             #[cfg(feature = "gossipsub")]
             gossipsub_config: self.gossipsub_config,
             #[cfg(feature = "floodsub")]
@@ -309,6 +344,10 @@ impl<S: Store> Default for Config<S> {
             kademlia_config: ("/ipfs/kad/1.0.0".to_string(), Box::new(|config| config)),
             #[cfg(feature = "kad")]
             kademlia_store_config: Box::new(|config| config),
+            #[cfg(feature = "kad")]
+            kademlia_store_factory: KadStoreConfig::Memory,
+            #[cfg(feature = "kad")]
+            kademlia_store: None,
             #[cfg(feature = "gossipsub")]
             gossipsub_config: Box::new(|keypair, config| {
                 (
@@ -759,7 +798,11 @@ where
         self
     }
 
-    /// Enables kademlia with custom memory store configuration
+    /// Enables kademlia with custom memory store configuration.
+    ///
+    /// Applies to both the default in-memory store and [`WriteBehindStore`]. Ignored when a
+    /// custom store is registered via [`Self::with_kademlia_store`] or
+    /// [`Self::with_kademlia_store_with`].
     #[cfg(feature = "kad")]
     pub fn with_kademlia_store_config<F>(mut self, f: F) -> Self
     where
@@ -767,6 +810,71 @@ where
     {
         self.protocols.kad = true;
         self.config.kademlia_store_config = Box::new(f);
+        self
+    }
+
+    /// Enables kademlia with a custom [`RecordStore`] implementation.
+    #[cfg(feature = "kad")]
+    pub fn with_kademlia_store<R>(mut self, store: R) -> Self
+    where
+        R: RecordStore + Send + 'static,
+    {
+        self.protocols.kad = true;
+        self.config.kademlia_store_factory =
+            KadStoreConfig::Custom(Box::new(move |_| KadStore::custom(store)));
+        self
+    }
+
+    /// Enables kademlia with a custom [`RecordStore`] constructed from the node's resolved [`PeerId`].
+    #[cfg(feature = "kad")]
+    pub fn with_kademlia_store_with<R, F>(mut self, f: F) -> Self
+    where
+        R: RecordStore + Send + 'static,
+        F: FnOnce(PeerId) -> R + 'static,
+    {
+        self.protocols.kad = true;
+        self.config.kademlia_store_factory =
+            KadStoreConfig::Custom(Box::new(move |peer_id| KadStore::custom(f(peer_id))));
+        self
+    }
+
+    /// Enables kademlia with a hydrated [`WriteBehindStore`] backed by `backend` using default
+    /// [`WriteBehindConfig`].
+    ///
+    /// Persisted records are loaded asynchronously during [`Self::build`] and subsequent writes
+    /// are coalesced and flushed in the background so disk or IndexedDB I/O never blocks the swarm.
+    #[cfg(feature = "kad")]
+    pub fn with_kademlia_persistence<P>(self, backend: P) -> Self
+    where
+        P: RecordPersistence,
+    {
+        self.with_kademlia_persistence_with_config(backend, WriteBehindConfig::default())
+    }
+
+    /// Enables kademlia with a hydrated [`WriteBehindStore`] backed by `backend` and custom
+    /// [`WriteBehindConfig`].
+    #[cfg(feature = "kad")]
+    pub fn with_kademlia_persistence_with_config<P>(
+        mut self,
+        backend: P,
+        config: WriteBehindConfig,
+    ) -> Self
+    where
+        P: RecordPersistence,
+    {
+        self.protocols.kad = true;
+        self.config.kademlia_store_factory = KadStoreConfig::Persistence(Box::new(
+            move |peer_id, store_config| {
+                Box::pin(async move {
+                    let (store, flusher) =
+                        WriteBehindStore::hydrate(peer_id, store_config, backend, config).await?;
+                    Ok((
+                        KadStore::write_behind(store),
+                        Box::pin(flusher.run()) as BoxFuture<'static, ()>,
+                    ))
+                })
+            },
+        ));
         self
     }
 
@@ -1449,6 +1557,31 @@ where
 
         let peer_id = keypair.public().to_peer_id();
 
+        #[allow(unused_mut)]
+        let mut config = config;
+
+        #[cfg(feature = "kad")]
+        let kad_flusher = if protocols.kad {
+            let store_config_fn =
+                std::mem::replace(&mut config.kademlia_store_config, Box::new(|c| c));
+            let store_config = store_config_fn(Default::default());
+            let (store, flusher) = match std::mem::replace(
+                &mut config.kademlia_store_factory,
+                KadStoreConfig::Memory,
+            ) {
+                KadStoreConfig::Memory => (KadStore::memory(peer_id, store_config), None),
+                KadStoreConfig::Custom(factory) => (factory(peer_id), None),
+                KadStoreConfig::Persistence(hydrate) => {
+                    let (store, flusher) = hydrate(peer_id, store_config).await?;
+                    (store, Some(flusher))
+                }
+            };
+            config.kademlia_store = Some(store);
+            flusher
+        } else {
+            None
+        };
+
         let swarm_config = swarm_config(libp2p::swarm::Config::with_executor(ConnexaExecutor));
         let (behaviour, relay_transport) =
             behaviour::Behaviour::new(&keypair, custom_behaviour, config, protocols)?;
@@ -1469,6 +1602,11 @@ where
             let _entered = span.enter();
             let swarm = connexa_task.swarm.as_mut().expect("valid swarm");
             preload_callback(&keypair, swarm, &keychain, &mut connexa_task.context);
+        }
+
+        #[cfg(feature = "kad")]
+        if let Some(flusher) = kad_flusher {
+            async_rt::task::dispatch(flusher.instrument(span.clone()));
         }
 
         let task_span = span.clone();
