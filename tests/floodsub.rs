@@ -3,8 +3,26 @@
 mod common;
 
 use connexa::error::{Error, Protocol, floodsub};
-use connexa::prelude::{FloodsubEvent, FloodsubMessage, PeerId};
+use connexa::handle::Connexa;
+use connexa::prelude::{ConnexaSwarmEvent, FloodsubEvent, FloodsubMessage, Multiaddr, PeerId};
 use futures::stream::BoxStream;
+
+async fn dial_and_wait_established(
+    dialer: &Connexa,
+    dialer_id: PeerId,
+    listener: &Connexa,
+    addr: Multiaddr,
+) {
+    let mut listener_events = listener.swarm().listener().await.unwrap();
+    dialer.swarm().dial(addr).await.unwrap();
+    common::next_matching(&mut listener_events, |event| {
+        matches!(
+            event,
+            ConnexaSwarmEvent::ConnectionEstablished { peer_id, .. } if *peer_id == dialer_id
+        )
+    })
+    .await;
+}
 
 async fn next_message(events: &mut BoxStream<'static, FloodsubEvent>) -> FloodsubMessage {
     let event = common::next_matching(events, |event| {
@@ -31,7 +49,7 @@ async fn deliver_messages_to_topic_listeners() {
         let mut another_listener = receiver.floodsub().listener("first").await.unwrap();
         let mut second_events = receiver.floodsub().listener("second").await.unwrap();
 
-        sender.swarm().dial(addr).await.unwrap();
+        dial_and_wait_established(&sender, sender_id, &receiver, addr).await;
         sender
             .floodsub()
             .add_node_to_partial_view(receiver_id)
@@ -99,7 +117,7 @@ async fn publish_without_a_local_subscription() {
         let mut first_events = receiver.floodsub().listener("first").await.unwrap();
         let mut second_events = receiver.floodsub().listener("second").await.unwrap();
 
-        sender.swarm().dial(addr).await.unwrap();
+        dial_and_wait_established(&sender, sender_id, &receiver, addr).await;
         sender
             .floodsub()
             .add_node_to_partial_view(receiver_id)
@@ -139,12 +157,12 @@ async fn publish_without_a_local_subscription() {
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 async fn track_remote_subscriptions() {
     common::timeout(async {
-        let (node, _, _) =
+        let (node, node_id, _) =
             common::spawn_connexa_with_config(|builder| builder.with_floodsub()).await;
         let (peer, peer_id, addr) =
             common::spawn_connexa_with_config(|builder| builder.with_floodsub()).await;
         let mut events = node.floodsub().listener("topic").await.unwrap();
-        node.swarm().dial(addr).await.unwrap();
+        dial_and_wait_established(&node, node_id, &peer, addr).await;
 
         peer.floodsub().subscribe("topic").await.unwrap();
         common::next_matching(
