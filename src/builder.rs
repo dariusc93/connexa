@@ -843,6 +843,7 @@ where
     ///
     /// Persisted records are loaded asynchronously during [`Self::build`] and subsequent writes
     /// are coalesced and flushed in the background so disk or IndexedDB I/O never blocks the swarm.
+    /// Call `ConnexaDht::flush_store` before runtime shutdown if you need guaranteed durability.
     #[cfg(feature = "kad")]
     pub fn with_kademlia_persistence<P>(self, backend: P) -> Self
     where

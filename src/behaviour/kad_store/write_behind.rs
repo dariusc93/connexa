@@ -1,5 +1,5 @@
 use futures::channel::oneshot;
-use futures::future::select;
+use futures::future::{Either, select};
 use futures_timer::Delay;
 use libp2p::kad::store::{MemoryStore, MemoryStoreConfig, RecordStore, Result as StoreResult};
 use libp2p::kad::{ProviderRecord, Record, RecordKey};
@@ -11,6 +11,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
 use web_time::{Instant, SystemTime, UNIX_EPOCH};
+
+const MIN_RETRY_BACKOFF: Duration = Duration::from_millis(50);
 
 /// Portable representation of a Kademlia [`Record`] with wall-clock expiration.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,7 +136,8 @@ pub trait RecordPersistence: Send + Sync + 'static {
 pub struct WriteBehindConfig {
     /// How long to wait after the first dirty write to coalesce additional mutations before flushing.
     pub flush_interval: Duration,
-    /// Flush immediately without waiting for `flush_interval` once this many dirty entries are queued.
+    /// Maximum number of mutations sent per [`RecordPersistence::apply_batch`] call, and the dirty
+    /// entry threshold that triggers an immediate flush without waiting for `flush_interval`.
     pub max_batch_size: usize,
 }
 
@@ -154,11 +157,16 @@ impl WriteBehindConfig {
         self
     }
 
-    /// Sets the dirty entry count threshold that triggers an immediate flush.
+    /// Sets the maximum batch size per `apply_batch` call and immediate flush threshold.
     pub fn with_max_batch_size(mut self, max_batch_size: usize) -> Self {
         self.max_batch_size = max_batch_size.max(1);
         self
     }
+}
+
+struct DirtyEntry<T> {
+    op: T,
+    generation: u64,
 }
 
 enum DirtyRecordOp {
@@ -171,9 +179,12 @@ enum DirtyProviderOp {
     Remove,
 }
 
+type DirtyRecordBatch = Vec<(Vec<u8>, DirtyEntry<DirtyRecordOp>)>;
+type DirtyProviderBatch = Vec<((Vec<u8>, PeerId), DirtyEntry<DirtyProviderOp>)>;
+
 struct DirtyState {
-    records: HashMap<Vec<u8>, DirtyRecordOp>,
-    providers: HashMap<(Vec<u8>, PeerId), DirtyProviderOp>,
+    records: HashMap<Vec<u8>, DirtyEntry<DirtyRecordOp>>,
+    providers: HashMap<(Vec<u8>, PeerId), DirtyEntry<DirtyProviderOp>>,
     dirty_generation: u64,
     flushed_generation: u64,
     flush_waiters: Vec<(u64, oneshot::Sender<std::io::Result<()>>)>,
@@ -201,20 +212,74 @@ impl DirtyState {
     fn is_empty(&self) -> bool {
         self.records.is_empty() && self.providers.is_empty()
     }
+
+    fn min_pending_generation(&self) -> Option<u64> {
+        let min_rec = self.records.values().map(|entry| entry.generation).min();
+        let min_prov = self.providers.values().map(|entry| entry.generation).min();
+        match (min_rec, min_prov) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    fn drain_batch(&mut self, max_batch_size: usize) -> (DirtyRecordBatch, DirtyProviderBatch) {
+        if self.pending_len() <= max_batch_size {
+            let records = self.records.drain().collect();
+            let providers = self.providers.drain().collect();
+            return (records, providers);
+        }
+
+        enum SelectedKey {
+            Record(Vec<u8>),
+            Provider((Vec<u8>, PeerId)),
+        }
+
+        // Prioritize the oldest pending generations so earlier flush waiters never starve
+        // behind newer writes when draining in chunks
+        let mut candidates = Vec::with_capacity(self.pending_len());
+        for (key, entry) in &self.records {
+            candidates.push((entry.generation, SelectedKey::Record(key.clone())));
+        }
+        for (key, entry) in &self.providers {
+            candidates.push((entry.generation, SelectedKey::Provider(key.clone())));
+        }
+
+        candidates.select_nth_unstable_by_key(max_batch_size - 1, |(generation, _)| *generation);
+        candidates.truncate(max_batch_size);
+
+        let mut records = Vec::new();
+        let mut providers = Vec::new();
+        for (_, selected) in candidates {
+            match selected {
+                SelectedKey::Record(key) => {
+                    if let Some(entry) = self.records.remove(&key) {
+                        records.push((key, entry));
+                    }
+                }
+                SelectedKey::Provider(key) => {
+                    if let Some(entry) = self.providers.remove(&key) {
+                        providers.push((key, entry));
+                    }
+                }
+            }
+        }
+
+        (records, providers)
+    }
 }
 
 struct SharedState {
     dirty: Mutex<DirtyState>,
-    dirty_notify: Notify,
-    urgent_notify: Notify,
+    notify: Notify,
 }
 
 impl SharedState {
     fn new() -> Self {
         Self {
             dirty: Mutex::new(DirtyState::new()),
-            dirty_notify: Notify::new(),
-            urgent_notify: Notify::new(),
+            notify: Notify::new(),
         }
     }
 }
@@ -251,8 +316,7 @@ impl WriteBehindFlushHandle {
             rx
         };
 
-        self.state.dirty_notify.notify_one();
-        self.state.urgent_notify.notify_one();
+        self.state.notify.notify_one();
 
         rx.await.map_err(|_| {
             std::io::Error::new(
@@ -265,10 +329,13 @@ impl WriteBehindFlushHandle {
 
 /// Non-blocking Kademlia [`RecordStore`] that serves reads and writes from an in-memory
 /// [`MemoryStore`] while coalescing mutations for asynchronous persistence.
+///
+/// Dropping `WriteBehindStore` triggers a final background flush, though callers that require
+/// guaranteed durability before process or runtime shutdown should call [`Self::flush`] (or
+/// `ConnexaDht::flush_store`) before exiting.
 pub struct WriteBehindStore {
     inner: MemoryStore,
     state: Arc<SharedState>,
-    max_batch_size: usize,
 }
 
 impl WriteBehindStore {
@@ -309,7 +376,6 @@ impl WriteBehindStore {
         let store = Self {
             inner,
             state: Arc::clone(&state),
-            max_batch_size,
         };
         let flusher = WriteBehindFlusher {
             backend,
@@ -340,18 +406,15 @@ impl WriteBehindStore {
         &self.inner
     }
 
-    fn record_mutation(&self, f: impl FnOnce(&mut DirtyState)) {
-        let urgent = {
+    fn record_mutation(&self, f: impl FnOnce(&mut DirtyState, u64)) {
+        {
             let mut dirty = self.state.dirty.lock().unwrap_or_else(|e| e.into_inner());
-            f(&mut dirty);
             dirty.dirty_generation = dirty.dirty_generation.saturating_add(1);
-            dirty.pending_len() >= self.max_batch_size
-        };
-
-        self.state.dirty_notify.notify_one();
-        if urgent {
-            self.state.urgent_notify.notify_one();
+            let generation = dirty.dirty_generation;
+            f(&mut dirty, generation);
         }
+
+        self.state.notify.notify_one();
     }
 }
 
@@ -361,8 +424,7 @@ impl Drop for WriteBehindStore {
             let mut dirty = self.state.dirty.lock().unwrap_or_else(|e| e.into_inner());
             dirty.closed = true;
         }
-        self.state.dirty_notify.notify_one();
-        self.state.urgent_notify.notify_one();
+        self.state.notify.notify_one();
     }
 }
 
@@ -375,21 +437,34 @@ impl RecordStore for WriteBehindStore {
     }
 
     fn put(&mut self, r: Record) -> StoreResult<()> {
-        let persisted = PersistedRecord::from_record(&r);
+        let key = r.key.clone();
         self.inner.put(r)?;
-        self.record_mutation(|dirty| {
-            dirty
-                .records
-                .insert(persisted.key.clone(), DirtyRecordOp::Put(persisted));
-        });
+        if let Some(stored) = self.inner.get(&key) {
+            let persisted = PersistedRecord::from_record(stored.as_ref());
+            self.record_mutation(|dirty, generation| {
+                dirty.records.insert(
+                    persisted.key.clone(),
+                    DirtyEntry {
+                        op: DirtyRecordOp::Put(persisted),
+                        generation,
+                    },
+                );
+            });
+        }
         Ok(())
     }
 
     fn remove(&mut self, k: &RecordKey) {
         self.inner.remove(k);
         let key = k.to_vec();
-        self.record_mutation(|dirty| {
-            dirty.records.insert(key, DirtyRecordOp::Remove);
+        self.record_mutation(|dirty, generation| {
+            dirty.records.insert(
+                key,
+                DirtyEntry {
+                    op: DirtyRecordOp::Remove,
+                    generation,
+                },
+            );
         });
     }
 
@@ -398,12 +473,28 @@ impl RecordStore for WriteBehindStore {
     }
 
     fn add_provider(&mut self, record: ProviderRecord) -> StoreResult<()> {
-        let persisted = PersistedProviderRecord::from_provider_record(&record);
+        let key = record.key.clone();
+        let provider = record.provider;
         self.inner.add_provider(record)?;
-        self.record_mutation(|dirty| {
-            let key = (persisted.key.clone(), persisted.provider);
-            dirty.providers.insert(key, DirtyProviderOp::Add(persisted));
-        });
+        // MemoryStore silently ignores new providers at max_providers_per_key while returning Ok
+        if let Some(stored) = self
+            .inner
+            .providers(&key)
+            .into_iter()
+            .find(|p| p.provider == provider)
+        {
+            let persisted = PersistedProviderRecord::from_provider_record(&stored);
+            self.record_mutation(|dirty, generation| {
+                let map_key = (persisted.key.clone(), persisted.provider);
+                dirty.providers.insert(
+                    map_key,
+                    DirtyEntry {
+                        op: DirtyProviderOp::Add(persisted),
+                        generation,
+                    },
+                );
+            });
+        }
         Ok(())
     }
 
@@ -418,8 +509,14 @@ impl RecordStore for WriteBehindStore {
     fn remove_provider(&mut self, k: &RecordKey, p: &PeerId) {
         self.inner.remove_provider(k, p);
         let key = (k.to_vec(), *p);
-        self.record_mutation(|dirty| {
-            dirty.providers.insert(key, DirtyProviderOp::Remove);
+        self.record_mutation(|dirty, generation| {
+            dirty.providers.insert(
+                key,
+                DirtyEntry {
+                    op: DirtyProviderOp::Remove,
+                    generation,
+                },
+            );
         });
     }
 }
@@ -436,75 +533,104 @@ impl<P: RecordPersistence> WriteBehindFlusher<P> {
     /// Drives background flushes until the paired [`WriteBehindStore`] is dropped and all pending
     /// mutations have been flushed.
     pub async fn run(self) {
+        let mut last_failed = false;
+        let mut draining_remainder = false;
+
         loop {
             enum Action {
                 Exit,
                 WaitForDirty,
-                Debounce,
+                Debounce(Duration),
                 FlushNow,
             }
 
-            let action = {
-                let dirty = self.state.dirty.lock().unwrap_or_else(|e| e.into_inner());
-                if dirty.is_empty() && dirty.flush_waiters.is_empty() {
-                    if dirty.closed {
-                        Action::Exit
-                    } else {
-                        Action::WaitForDirty
-                    }
-                } else if dirty.closed
-                    || !dirty.flush_waiters.is_empty()
-                    || dirty.pending_len() >= self.config.max_batch_size
-                    || self.config.flush_interval.is_zero()
-                {
-                    Action::FlushNow
-                } else {
-                    Action::Debounce
-                }
-            };
+            let mut debounce_duration = None;
+            {
+                let mut wait_notified = std::pin::pin!(self.state.notify.notified());
+                wait_notified.as_mut().enable();
 
-            match action {
-                Action::Exit => break,
-                Action::WaitForDirty => {
-                    self.state.dirty_notify.notified().await;
-                    continue;
+                let action = {
+                    let dirty = self.state.dirty.lock().unwrap_or_else(|e| e.into_inner());
+                    if dirty.is_empty() && dirty.flush_waiters.is_empty() {
+                        if dirty.closed {
+                            Action::Exit
+                        } else {
+                            Action::WaitForDirty
+                        }
+                    } else if dirty.closed || !dirty.flush_waiters.is_empty() {
+                        Action::FlushNow
+                    } else if last_failed {
+                        Action::Debounce(self.config.flush_interval.max(MIN_RETRY_BACKOFF))
+                    } else if draining_remainder
+                        || dirty.pending_len() >= self.config.max_batch_size
+                        || self.config.flush_interval.is_zero()
+                    {
+                        Action::FlushNow
+                    } else {
+                        Action::Debounce(self.config.flush_interval)
+                    }
+                };
+
+                match action {
+                    Action::Exit => break,
+                    Action::WaitForDirty => {
+                        draining_remainder = false;
+                        wait_notified.await;
+                        continue;
+                    }
+                    Action::Debounce(wait_duration) => {
+                        debounce_duration = Some(wait_duration);
+                    }
+                    Action::FlushNow => {}
                 }
-                Action::Debounce => {
-                    let delay = std::pin::pin!(Delay::new(self.config.flush_interval));
-                    let urgent = std::pin::pin!(self.state.urgent_notify.notified());
-                    let _ = select(delay, urgent).await;
-                }
-                Action::FlushNow => {}
             }
 
-            let (target_gen, records, providers) = {
+            if let Some(wait_duration) = debounce_duration {
+                let mut delay = std::pin::pin!(Delay::new(wait_duration));
+                loop {
+                    let mut notified = std::pin::pin!(self.state.notify.notified());
+                    notified.as_mut().enable();
+                    let should_flush_now = {
+                        let dirty = self.state.dirty.lock().unwrap_or_else(|e| e.into_inner());
+                        dirty.closed
+                            || !dirty.flush_waiters.is_empty()
+                            || (!last_failed && dirty.pending_len() >= self.config.max_batch_size)
+                    };
+                    if should_flush_now {
+                        break;
+                    }
+                    match select(delay.as_mut(), notified).await {
+                        Either::Left(_) => break,
+                        Either::Right(_) => {}
+                    }
+                }
+            }
+
+            let (batch_records, batch_providers) = {
                 let mut dirty = self.state.dirty.lock().unwrap_or_else(|e| e.into_inner());
-                (
-                    dirty.dirty_generation,
-                    std::mem::take(&mut dirty.records),
-                    std::mem::take(&mut dirty.providers),
-                )
+                dirty.drain_batch(self.config.max_batch_size)
             };
 
-            let mut mutations = Vec::with_capacity(records.len() + providers.len());
-            for (key, op) in records {
-                match op {
+            let mut mutations = Vec::with_capacity(batch_records.len() + batch_providers.len());
+            for (key, entry) in &batch_records {
+                match &entry.op {
                     DirtyRecordOp::Put(record) => {
-                        mutations.push(RecordStoreMutation::PutRecord(record))
+                        mutations.push(RecordStoreMutation::PutRecord(record.clone()))
                     }
                     DirtyRecordOp::Remove => {
-                        mutations.push(RecordStoreMutation::RemoveRecord { key })
+                        mutations.push(RecordStoreMutation::RemoveRecord { key: key.clone() })
                     }
                 }
             }
-            for ((key, provider), op) in providers {
-                match op {
+            for ((key, provider), entry) in &batch_providers {
+                match &entry.op {
                     DirtyProviderOp::Add(record) => {
-                        mutations.push(RecordStoreMutation::AddProvider(record))
+                        mutations.push(RecordStoreMutation::AddProvider(record.clone()))
                     }
-                    DirtyProviderOp::Remove => {
-                        mutations.push(RecordStoreMutation::RemoveProvider { key, provider })
-                    }
+                    DirtyProviderOp::Remove => mutations.push(RecordStoreMutation::RemoveProvider {
+                        key: key.clone(),
+                        provider: *provider,
+                    }),
                 }
             }
 
@@ -514,32 +640,63 @@ impl<P: RecordPersistence> WriteBehindFlusher<P> {
                 self.backend.apply_batch(mutations).await
             };
 
-            if let Err(ref err) = result {
-                tracing::warn!(error = %err, "failed to persist kademlia record batch");
-            }
+            match result {
+                Ok(()) => {
+                    last_failed = false;
+                    let completed_waiters = {
+                        let mut dirty = self.state.dirty.lock().unwrap_or_else(|e| e.into_inner());
+                        let completed_gen = match dirty.min_pending_generation() {
+                            Some(min_gen) => min_gen.saturating_sub(1),
+                            None => dirty.dirty_generation,
+                        };
+                        dirty.flushed_generation = dirty.flushed_generation.max(completed_gen);
+                        let flushed_gen = dirty.flushed_generation;
+                        draining_remainder = !dirty.is_empty();
 
-            let completed_waiters = {
-                let mut dirty = self.state.dirty.lock().unwrap_or_else(|e| e.into_inner());
-                dirty.flushed_generation = dirty.flushed_generation.max(target_gen);
-                let mut ready = Vec::new();
-                let mut remaining = Vec::new();
-                for (waiter_gen, tx) in dirty.flush_waiters.drain(..) {
-                    if waiter_gen <= target_gen {
-                        ready.push(tx);
-                    } else {
-                        remaining.push((waiter_gen, tx));
+                        let mut ready = Vec::new();
+                        let mut remaining = Vec::new();
+                        for (waiter_gen, tx) in dirty.flush_waiters.drain(..) {
+                            if waiter_gen <= flushed_gen {
+                                ready.push(tx);
+                            } else {
+                                remaining.push((waiter_gen, tx));
+                            }
+                        }
+                        dirty.flush_waiters = remaining;
+                        ready
+                    };
+
+                    for tx in completed_waiters {
+                        let _ = tx.send(Ok(()));
                     }
                 }
-                dirty.flush_waiters = remaining;
-                ready
-            };
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to persist kademlia record batch");
+                    last_failed = true;
+                    draining_remainder = false;
 
-            for tx in completed_waiters {
-                let outcome = match &result {
-                    Ok(()) => Ok(()),
-                    Err(err) => Err(std::io::Error::new(err.kind(), err.to_string())),
-                };
-                let _ = tx.send(outcome);
+                    let (failed_waiters, should_exit) = {
+                        let mut dirty = self.state.dirty.lock().unwrap_or_else(|e| e.into_inner());
+                        // Re-queue failed mutations without overwriting newer changes for the same key
+                        for (key, entry) in batch_records {
+                            dirty.records.entry(key).or_insert(entry);
+                        }
+                        for (key, entry) in batch_providers {
+                            dirty.providers.entry(key).or_insert(entry);
+                        }
+                        let waiters = std::mem::take(&mut dirty.flush_waiters);
+                        (waiters, dirty.closed)
+                    };
+
+                    for (_, tx) in failed_waiters {
+                        let _ = tx.send(Err(std::io::Error::new(err.kind(), err.to_string())));
+                    }
+
+                    // Do not spin retrying forever if the store is already closed
+                    if should_exit {
+                        break;
+                    }
+                }
             }
         }
     }
@@ -594,19 +751,23 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    type BatchGate = Arc<Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>>;
+
     #[derive(Clone, Default)]
     struct InMemoryPersistence {
         inner: Arc<Mutex<PersistedStoreSnapshot>>,
         batch_calls: Arc<AtomicUsize>,
+        batch_sizes: Arc<Mutex<Vec<usize>>>,
         fail_next: Arc<Mutex<Option<std::io::ErrorKind>>>,
+        fail_always: Arc<Mutex<Option<std::io::ErrorKind>>>,
+        gate: BatchGate,
     }
 
     impl InMemoryPersistence {
         fn with_snapshot(snapshot: PersistedStoreSnapshot) -> Self {
             Self {
                 inner: Arc::new(Mutex::new(snapshot)),
-                batch_calls: Arc::new(AtomicUsize::new(0)),
-                fail_next: Arc::new(Mutex::new(None)),
+                ..Default::default()
             }
         }
 
@@ -618,8 +779,23 @@ mod tests {
             self.batch_calls.load(Ordering::SeqCst)
         }
 
+        fn batch_sizes(&self) -> Vec<usize> {
+            self.batch_sizes.lock().unwrap().clone()
+        }
+
         fn fail_next_with(&self, kind: std::io::ErrorKind) {
             *self.fail_next.lock().unwrap() = Some(kind);
+        }
+
+        fn fail_always_with(&self, kind: std::io::ErrorKind) {
+            *self.fail_always.lock().unwrap() = Some(kind);
+        }
+
+        fn pause_next_batch(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+            let (entered_tx, entered_rx) = oneshot::channel();
+            let (release_tx, release_rx) = oneshot::channel();
+            *self.gate.lock().unwrap() = Some((entered_tx, release_rx));
+            (entered_rx, release_tx)
         }
     }
 
@@ -630,6 +806,17 @@ mod tests {
 
         async fn apply_batch(&self, mutations: Vec<RecordStoreMutation>) -> std::io::Result<()> {
             self.batch_calls.fetch_add(1, Ordering::SeqCst);
+            self.batch_sizes.lock().unwrap().push(mutations.len());
+
+            let gate = self.gate.lock().unwrap().take();
+            if let Some((entered_tx, release_rx)) = gate {
+                let _ = entered_tx.send(());
+                let _ = release_rx.await;
+            }
+
+            if let Some(kind) = *self.fail_always.lock().unwrap() {
+                return Err(std::io::Error::new(kind, "persistent failure"));
+            }
             if let Some(kind) = self.fail_next.lock().unwrap().take() {
                 return Err(std::io::Error::new(kind, "injected persistence failure"));
             }
@@ -810,7 +997,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn flush_surfaces_backend_error() {
+    async fn flush_surfaces_backend_error_and_retry_persists_record() {
         let local_id = PeerId::random();
         let backend = InMemoryPersistence::default();
         backend.fail_next_with(std::io::ErrorKind::PermissionDenied);
@@ -831,6 +1018,232 @@ mod tests {
 
         let err = store.flush().await.unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(backend.snapshot().records.is_empty());
+
+        // Retrying flush without another put should wake immediately and persist the record
+        tokio::time::timeout(Duration::from_secs(2), store.flush())
+            .await
+            .expect("retry flush should wake immediately instead of waiting for flush_interval")
+            .unwrap();
+        let snap = backend.snapshot();
+        assert_eq!(snap.records.len(), 1);
+        assert_eq!(snap.records[0].key, b"fail-key");
+        assert_eq!(snap.records[0].value, b"val");
+        assert_eq!(backend.batch_calls(), 2);
+
+        drop(store);
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn newer_put_and_delete_win_over_requeued_failed_batch() {
+        let local_id = PeerId::random();
+        let backend = InMemoryPersistence::default();
+        backend.fail_next_with(std::io::ErrorKind::Interrupted);
+        let (entered_rx, release_tx) = backend.pause_next_batch();
+
+        let (mut store, flusher) = WriteBehindStore::hydrate(
+            local_id,
+            MemoryStoreConfig::default(),
+            backend.clone(),
+            WriteBehindConfig::default().with_flush_interval(Duration::from_secs(10)),
+        )
+        .await
+        .unwrap();
+
+        let handle = tokio::spawn(flusher.run());
+
+        store
+            .put(Record::new(b"overwrite-key".to_vec(), b"v1".to_vec()))
+            .unwrap();
+        store
+            .put(Record::new(b"delete-key".to_vec(), b"v1".to_vec()))
+            .unwrap();
+        store
+            .put(Record::new(b"untouched-key".to_vec(), b"v1".to_vec()))
+            .unwrap();
+
+        let flush_handle = store.flush_handle();
+        let first_flush = tokio::spawn(async move { flush_handle.flush().await });
+
+        // Wait until the first batch is in flight inside apply_batch
+        entered_rx.await.unwrap();
+
+        // Issue a newer put and a newer delete while the first batch is failing
+        store
+            .put(Record::new(b"overwrite-key".to_vec(), b"v2".to_vec()))
+            .unwrap();
+        store.remove(&RecordKey::from(b"delete-key".to_vec()));
+
+        // Let the first batch fail
+        let _ = release_tx.send(());
+        let err = first_flush.await.unwrap().unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+
+        // Retry should persist v2 for overwrite-key, delete delete-key, and keep untouched-key
+        store.flush().await.unwrap();
+        let snap = backend.snapshot();
+        assert_eq!(snap.records.len(), 2);
+        let by_key: HashMap<_, _> = snap
+            .records
+            .into_iter()
+            .map(|r| (r.key, r.value))
+            .collect();
+        assert_eq!(by_key.get(b"overwrite-key".as_slice()), Some(&b"v2".to_vec()));
+        assert_eq!(by_key.get(b"untouched-key".as_slice()), Some(&b"v1".to_vec()));
+        assert!(!by_key.contains_key(b"delete-key".as_slice()));
+
+        drop(store);
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn drop_with_permanently_failing_backend_exits_cleanly() {
+        let local_id = PeerId::random();
+        let backend = InMemoryPersistence::default();
+        backend.fail_always_with(std::io::ErrorKind::ReadOnlyFilesystem);
+
+        let (mut store, flusher) = WriteBehindStore::hydrate(
+            local_id,
+            MemoryStoreConfig::default(),
+            backend.clone(),
+            WriteBehindConfig::default().with_flush_interval(Duration::from_secs(10)),
+        )
+        .await
+        .unwrap();
+
+        let handle = tokio::spawn(flusher.run());
+        store
+            .put(Record::new(b"k".to_vec(), b"v".to_vec()))
+            .unwrap();
+
+        drop(store);
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("flusher should exit instead of livelocking")
+            .unwrap();
+        assert_eq!(backend.batch_calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn chunks_batches_to_max_batch_size() {
+        let local_id = PeerId::random();
+        let backend = InMemoryPersistence::default();
+        let (entered_rx, release_tx) = backend.pause_next_batch();
+
+        let (mut store, flusher) = WriteBehindStore::hydrate(
+            local_id,
+            MemoryStoreConfig::default(),
+            backend.clone(),
+            WriteBehindConfig::default()
+                .with_flush_interval(Duration::from_secs(10))
+                .with_max_batch_size(2),
+        )
+        .await
+        .unwrap();
+
+        let handle = tokio::spawn(flusher.run());
+
+        // Trigger the first batch and hold it in flight so 5 more entries queue up
+        store
+            .put(Record::new(b"k0".to_vec(), b"v0".to_vec()))
+            .unwrap();
+        let fh = store.flush_handle();
+        let first_flush = tokio::spawn(async move { fh.flush().await });
+        entered_rx.await.unwrap();
+
+        for i in 1..=5u8 {
+            store
+                .put(Record::new(vec![b'k', i], vec![b'v', i]))
+                .unwrap();
+        }
+
+        let _ = release_tx.send(());
+        first_flush.await.unwrap().unwrap();
+        store.flush().await.unwrap();
+
+        assert!(backend.batch_sizes().iter().all(|&len| len <= 2));
+        assert_eq!(backend.snapshot().records.len(), 6);
+
+        drop(store);
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn add_provider_respects_memory_store_max_providers_per_key() {
+        let local_id = PeerId::random();
+        let backend = InMemoryPersistence::default();
+        let store_config = MemoryStoreConfig {
+            max_providers_per_key: 1,
+            ..Default::default()
+        };
+
+        let (mut store, flusher) = WriteBehindStore::hydrate(
+            local_id,
+            store_config,
+            backend.clone(),
+            WriteBehindConfig::default().with_flush_interval(Duration::from_secs(10)),
+        )
+        .await
+        .unwrap();
+
+        let handle = tokio::spawn(flusher.run());
+        let first_peer = PeerId::random();
+        let second_peer = PeerId::random();
+        let key = RecordKey::from(b"capped-key".to_vec());
+
+        store
+            .add_provider(ProviderRecord::new(key.clone(), first_peer, vec![]))
+            .unwrap();
+        // MemoryStore silently ignores the second provider at max_providers_per_key = 1
+        store
+            .add_provider(ProviderRecord::new(key.clone(), second_peer, vec![]))
+            .unwrap();
+
+        store.flush().await.unwrap();
+
+        let snap = backend.snapshot();
+        assert_eq!(snap.providers.len(), 1);
+        assert_eq!(snap.providers[0].provider, first_peer);
+
+        drop(store);
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn explicit_flush_does_not_bypass_subsequent_debounce() {
+        let local_id = PeerId::random();
+        let backend = InMemoryPersistence::default();
+
+        let (mut store, flusher) = WriteBehindStore::hydrate(
+            local_id,
+            MemoryStoreConfig::default(),
+            backend.clone(),
+            WriteBehindConfig::default().with_flush_interval(Duration::from_millis(120)),
+        )
+        .await
+        .unwrap();
+
+        let handle = tokio::spawn(flusher.run());
+
+        // First write flushed explicitly while the flusher starts from idle
+        store
+            .put(Record::new(b"first".to_vec(), b"1".to_vec()))
+            .unwrap();
+        store.flush().await.unwrap();
+        assert_eq!(backend.batch_calls(), 1);
+
+        // Next write should still wait for the debounce window rather than flushing immediately
+        store
+            .put(Record::new(b"second".to_vec(), b"2".to_vec()))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(backend.batch_calls(), 1);
+
+        // After the debounce interval elapses it should flush automatically
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(backend.batch_calls(), 2);
+        assert_eq!(backend.snapshot().records.len(), 2);
 
         drop(store);
         handle.await.unwrap();

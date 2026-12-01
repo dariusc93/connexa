@@ -203,8 +203,9 @@ where
 
     /// Flushes any pending write-behind Kademlia record mutations to persistent storage.
     ///
-    /// Note that this is no-op when Kademlia is backed by an in-memory or custom store without
-    /// write-behind persistence.
+    /// Call this before process or runtime shutdown if you need guaranteed durability, since the
+    /// background flusher runs detached. Note that this is a no-op when Kademlia is backed by an
+    /// in-memory or custom store without write-behind persistence.
     pub async fn flush_store(&self) -> ConnexaResult<()> {
         let handle = self
             .connexa
