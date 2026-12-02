@@ -1,6 +1,6 @@
 [package]
 name = "connexa"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 license = "Apache-2.0 OR MIT"
 authors = ["Darius Clark"]
@@ -108,7 +108,7 @@ pem = { version = "3.0.5" }
 cbor4ii = { version = "1.2.2", features = ["serde1"] }
 rand = { version = "0.10" }
 rcgen = { version = "0.14.3", features = ["pem", "x509-parser"] }
-redb = "2"
+redb = "5"
 rlimit = "0.12"
 rustls = { version = "0.23.45", default-features = false, features = ["ring", "std"] }
 send_wrapper = "0.6.0"

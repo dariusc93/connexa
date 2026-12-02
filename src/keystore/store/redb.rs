@@ -1,5 +1,5 @@
 use crate::keystore::{EncryptedEntry, Error, KeyMetadata, Keystore, Result};
-use redb::WriteTransaction;
+use redb::{ReadableDatabase, WriteTransaction};
 use redb::{Database, ReadableTable, TableDefinition, TableError, backends::InMemoryBackend};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
