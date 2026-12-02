@@ -211,11 +211,26 @@ where
         #[cfg(feature = "gossipsub")]
         let gossipsub = match protocols.gossipsub {
             true => {
-                let config_fn = config.gossipsub_config;
-                let (config_builder, auth) =
-                    config_fn(keypair, libp2p::gossipsub::ConfigBuilder::default());
-                let config = config_builder.build().map_err(std::io::Error::other)?;
-                let behaviour = libp2p::gossipsub::Behaviour::new(auth, config)
+                let (built_config, auth) = match config.gossipsub {
+                    Some(built) => built,
+                    None => {
+                        let (mut config_builder, auth) = match config.gossipsub_config {
+                            Some(config_fn) => {
+                                config_fn(keypair, libp2p::gossipsub::ConfigBuilder::default())
+                            }
+                            None => (
+                                libp2p::gossipsub::ConfigBuilder::default(),
+                                libp2p::gossipsub::MessageAuthenticity::Signed(keypair.clone()),
+                            ),
+                        };
+                        if config.gossipsub_validate_messages {
+                            config_builder.validate_messages();
+                        }
+                        let built_config = config_builder.build().map_err(std::io::Error::other)?;
+                        (built_config, auth)
+                    }
+                };
+                let behaviour = libp2p::gossipsub::Behaviour::new(auth, built_config)
                     .map_err(std::io::Error::other)?;
                 Toggle::from(Some(behaviour))
             }

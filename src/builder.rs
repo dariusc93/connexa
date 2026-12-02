@@ -276,7 +276,14 @@ pub(crate) struct Config<S: Store> {
     #[cfg(feature = "kad")]
     pub kademlia_store: Option<KadStore>,
     #[cfg(feature = "gossipsub")]
-    pub gossipsub_config: GossipsubConfigFn,
+    pub gossipsub_config: Option<GossipsubConfigFn>,
+    #[cfg(feature = "gossipsub")]
+    pub gossipsub_validate_messages: bool,
+    #[cfg(feature = "gossipsub")]
+    pub gossipsub: Option<(
+        libp2p::gossipsub::Config,
+        libp2p::gossipsub::MessageAuthenticity,
+    )>,
     #[cfg(feature = "floodsub")]
     pub floodsub_config: Box<dyn FnOnce(FloodsubConfig) -> FloodsubConfig>,
     #[cfg(feature = "ping")]
@@ -313,6 +320,10 @@ impl<S: Store> Config<S> {
             kademlia_store: self.kademlia_store,
             #[cfg(feature = "gossipsub")]
             gossipsub_config: self.gossipsub_config,
+            #[cfg(feature = "gossipsub")]
+            gossipsub_validate_messages: self.gossipsub_validate_messages,
+            #[cfg(feature = "gossipsub")]
+            gossipsub: self.gossipsub,
             #[cfg(feature = "floodsub")]
             floodsub_config: self.floodsub_config,
             #[cfg(feature = "ping")]
@@ -349,12 +360,11 @@ impl<S: Store> Default for Config<S> {
             #[cfg(feature = "kad")]
             kademlia_store: None,
             #[cfg(feature = "gossipsub")]
-            gossipsub_config: Box::new(|keypair, config| {
-                (
-                    config,
-                    libp2p::gossipsub::MessageAuthenticity::Signed(keypair.clone()),
-                )
-            }),
+            gossipsub_config: None,
+            #[cfg(feature = "gossipsub")]
+            gossipsub_validate_messages: false,
+            #[cfg(feature = "gossipsub")]
+            gossipsub: None,
             #[cfg(feature = "floodsub")]
             floodsub_config: Box::new(|config| config),
             #[cfg(feature = "ping")]
@@ -1070,7 +1080,20 @@ where
             ) + 'static,
     {
         self.protocols.gossipsub = true;
-        self.config.gossipsub_config = Box::new(config);
+        self.config.gossipsub_config = Some(Box::new(config));
+        self
+    }
+
+    /// Enables manual message validation for gossipsub propagation.
+    ///
+    /// When enabled, received gossipsub messages are not forwarded automatically and must be
+    /// accepted, rejected, or ignored via [`crate::types::GossipsubMessage::accept`],
+    /// [`crate::types::GossipsubMessage::reject`], [`crate::types::GossipsubMessage::ignore`],
+    /// or `ConnexaGossipsub::report_message`.
+    #[cfg(feature = "gossipsub")]
+    pub fn with_gossipsub_manual_validation(mut self) -> Self {
+        self.protocols.gossipsub = true;
+        self.config.gossipsub_validate_messages = true;
         self
     }
 
@@ -1583,6 +1606,26 @@ where
             None
         };
 
+        #[cfg(feature = "gossipsub")]
+        let gossipsub_validate_messages = if protocols.gossipsub {
+            let (mut config_builder, auth) = match config.gossipsub_config.take() {
+                Some(config_fn) => config_fn(&keypair, libp2p::gossipsub::ConfigBuilder::default()),
+                None => (
+                    libp2p::gossipsub::ConfigBuilder::default(),
+                    libp2p::gossipsub::MessageAuthenticity::Signed(keypair.clone()),
+                ),
+            };
+            if config.gossipsub_validate_messages {
+                config_builder.validate_messages();
+            }
+            let built_config = config_builder.build().map_err(std::io::Error::other)?;
+            let validate_messages = built_config.validate_messages();
+            config.gossipsub = Some((built_config, auth));
+            validate_messages
+        } else {
+            false
+        };
+
         let swarm_config = swarm_config(libp2p::swarm::Config::with_executor(ConnexaExecutor));
         let (behaviour, relay_transport) =
             behaviour::Behaviour::new(&keypair, custom_behaviour, config, protocols)?;
@@ -1598,6 +1641,8 @@ where
         connexa_task.set_listener_buffers(listener_buffers);
         #[cfg(all(feature = "identify", feature = "kad"))]
         connexa_task.set_identify_kad_address_filter(identify_kad_address_filter);
+        #[cfg(feature = "gossipsub")]
+        connexa_task.set_gossipsub_validate_messages(gossipsub_validate_messages);
 
         if let Some(preload_callback) = preload_callback {
             let _entered = span.enter();

@@ -658,7 +658,32 @@ pub enum FloodsubEvent {
 }
 
 #[cfg(feature = "gossipsub")]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, Debug)]
+pub(crate) struct GossipsubPropagation(
+    Arc<std::sync::Mutex<Option<oneshot::Sender<MessageAcceptance>>>>,
+);
+
+#[cfg(feature = "gossipsub")]
+impl GossipsubPropagation {
+    pub(crate) fn new(tx: oneshot::Sender<MessageAcceptance>) -> Self {
+        Self(Arc::new(std::sync::Mutex::new(Some(tx))))
+    }
+
+    pub(crate) fn report(&self, acceptance: MessageAcceptance) -> bool {
+        let tx = self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+        match tx {
+            Some(tx) => tx.send(acceptance).is_ok(),
+            None => false,
+        }
+    }
+
+    pub(crate) fn is_pending(&self) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+}
+
+#[cfg(feature = "gossipsub")]
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct GossipsubMessage {
     pub message_id: MessageId,
@@ -666,6 +691,58 @@ pub struct GossipsubMessage {
     pub source: Option<PeerId>,
     pub data: Bytes,
     pub sequence_number: Option<u64>,
+    pub(crate) propagate: Option<GossipsubPropagation>,
+}
+
+#[cfg(feature = "gossipsub")]
+impl PartialEq for GossipsubMessage {
+    fn eq(&self, other: &Self) -> bool {
+        self.message_id == other.message_id
+            && self.propagated_source == other.propagated_source
+            && self.source == other.source
+            && self.data == other.data
+            && self.sequence_number == other.sequence_number
+    }
+}
+
+#[cfg(feature = "gossipsub")]
+impl Eq for GossipsubMessage {}
+
+#[cfg(feature = "gossipsub")]
+impl GossipsubMessage {
+    /// Returns `true` when manual message validation is enabled for this message and no
+    /// validation decision has been reported yet.
+    pub fn requires_validation(&self) -> bool {
+        self.propagate
+            .as_ref()
+            .is_some_and(GossipsubPropagation::is_pending)
+    }
+
+    /// Reports a [`MessageAcceptance`] decision for this message when manual validation is
+    /// enabled.
+    ///
+    /// Returns `true` if the decision was queued for propagation reporting, or `false` if
+    /// automatic propagation is active or a decision was already reported.
+    pub fn report_validation(&self, acceptance: MessageAcceptance) -> bool {
+        self.propagate
+            .as_ref()
+            .is_some_and(|handle| handle.report(acceptance))
+    }
+
+    /// Accepts the message so gossipsub forwards it to other mesh peers.
+    pub fn accept(&self) -> bool {
+        self.report_validation(MessageAcceptance::Accept)
+    }
+
+    /// Rejects the message so gossipsub drops it and penalizes the sender's peer score.
+    pub fn reject(&self) -> bool {
+        self.report_validation(MessageAcceptance::Reject)
+    }
+
+    /// Ignores the message so gossipsub drops it from cache without penalizing the sender.
+    pub fn ignore(&self) -> bool {
+        self.report_validation(MessageAcceptance::Ignore)
+    }
 }
 
 #[cfg(feature = "floodsub")]

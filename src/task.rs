@@ -175,7 +175,10 @@ where
 
     #[cfg(feature = "gossipsub")]
     pub gossipsub_can_propagate:
-        FutureMap<(PeerId, MessageId), oneshot::Receiver<std::io::Result<MessageAcceptance>>>,
+        FutureMap<(PeerId, MessageId), oneshot::Receiver<MessageAcceptance>>,
+
+    #[cfg(feature = "gossipsub")]
+    pub gossipsub_validate_messages: bool,
 
     pub peerstore_ops: FutureSet<BoxFuture<'static, ()>>,
 
@@ -263,6 +266,8 @@ where
             gossipsub_listener: Default::default(),
             #[cfg(feature = "gossipsub")]
             gossipsub_can_propagate: Default::default(),
+            #[cfg(feature = "gossipsub")]
+            gossipsub_validate_messages: false,
             #[cfg(feature = "rendezvous")]
             pending_rendezvous_discover: Default::default(),
             #[cfg(feature = "rendezvous")]
@@ -281,6 +286,11 @@ where
     #[cfg(all(feature = "identify", feature = "kad"))]
     pub fn set_identify_kad_address_filter(&mut self, filter: IdentifyKadAddressFilter) {
         self.identify_kad_address_filter = filter;
+    }
+
+    #[cfg(feature = "gossipsub")]
+    pub fn set_gossipsub_validate_messages(&mut self, validate_messages: bool) {
+        self.gossipsub_validate_messages = validate_messages;
     }
 
     pub fn set_command_receiver(&mut self, command_receiver: mpsc::Receiver<Command<T>>) {
@@ -792,16 +802,15 @@ where
             self.gossipsub_can_propagate.poll_next_unpin(cx)
         {
             match result {
-                Ok(Ok(acceptance)) => {
+                Ok(acceptance) => {
                     tracing::trace!(?acceptance, "received message acceptance");
-                    let gossipsub = self
+                    let Some(gossipsub) = self
                         .swarm
                         .as_mut()
-                        .unwrap()
-                        .behaviour_mut()
-                        .gossipsub
-                        .as_mut()
-                        .unwrap();
+                        .and_then(|swarm| swarm.behaviour_mut().gossipsub.as_mut())
+                    else {
+                        continue;
+                    };
 
                     if !gossipsub.report_message_validation_result(
                         &message_id,
@@ -815,27 +824,18 @@ where
                         );
                         continue;
                     }
+                    should_wake = true;
                     tracing::trace!(
                         ?propagation_source,
                         ?message_id,
                         "reported message validation"
                     );
                 }
-                Ok(Err(e)) => {
-                    tracing::error!(
+                Err(_) => {
+                    tracing::trace!(
                         ?propagation_source,
                         ?message_id,
-                        ?e,
-                        "failed to report message validation"
-                    );
-                    continue;
-                }
-                Err(e) => {
-                    tracing::error!(
-                        ?propagation_source,
-                        ?message_id,
-                        ?e,
-                        "failed to report message validation"
+                        "gossipsub message dropped without inline validation decision"
                     );
                 }
             }
