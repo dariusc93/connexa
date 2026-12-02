@@ -606,9 +606,10 @@ impl<P: RecordPersistence> WriteBehindFlusher<P> {
                 }
             }
 
-            let (batch_records, batch_providers) = {
+            let (batch_records, batch_providers, had_remainder) = {
                 let mut dirty = self.state.dirty.lock().unwrap_or_else(|e| e.into_inner());
-                dirty.drain_batch(self.config.max_batch_size)
+                let (records, providers) = dirty.drain_batch(self.config.max_batch_size);
+                (records, providers, !dirty.is_empty())
             };
 
             let mut mutations = Vec::with_capacity(batch_records.len() + batch_providers.len());
@@ -651,7 +652,7 @@ impl<P: RecordPersistence> WriteBehindFlusher<P> {
                         };
                         dirty.flushed_generation = dirty.flushed_generation.max(completed_gen);
                         let flushed_gen = dirty.flushed_generation;
-                        draining_remainder = !dirty.is_empty();
+                        draining_remainder = had_remainder && !dirty.is_empty();
 
                         let mut ready = Vec::new();
                         let mut remaining = Vec::new();
@@ -1241,6 +1242,50 @@ mod tests {
         assert_eq!(backend.batch_calls(), 1);
 
         // After the debounce interval elapses it should flush automatically
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(backend.batch_calls(), 2);
+        assert_eq!(backend.snapshot().records.len(), 2);
+
+        drop(store);
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn write_during_inflight_batch_still_debounces() {
+        let local_id = PeerId::random();
+        let backend = InMemoryPersistence::default();
+        let (entered_rx, release_tx) = backend.pause_next_batch();
+
+        let (mut store, flusher) = WriteBehindStore::hydrate(
+            local_id,
+            MemoryStoreConfig::default(),
+            backend.clone(),
+            WriteBehindConfig::default().with_flush_interval(Duration::from_millis(120)),
+        )
+        .await
+        .unwrap();
+
+        let handle = tokio::spawn(flusher.run());
+
+        store
+            .put(Record::new(b"first".to_vec(), b"1".to_vec()))
+            .unwrap();
+        let fh = store.flush_handle();
+        let first_flush = tokio::spawn(async move { fh.flush().await });
+        entered_rx.await.unwrap();
+
+        // A fresh write arriving while a non-chunked batch is in flight should still debounce
+        store
+            .put(Record::new(b"second".to_vec(), b"2".to_vec()))
+            .unwrap();
+
+        let _ = release_tx.send(());
+        first_flush.await.unwrap().unwrap();
+        assert_eq!(backend.batch_calls(), 1);
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(backend.batch_calls(), 1);
+
         tokio::time::sleep(Duration::from_millis(150)).await;
         assert_eq!(backend.batch_calls(), 2);
         assert_eq!(backend.snapshot().records.len(), 2);
